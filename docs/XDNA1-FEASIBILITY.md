@@ -544,18 +544,35 @@ per column A fill + B fill (both MM2S) and one C drain (S2MM), so **no column ha
 - The strided zero-write for border re-zeroing and the parity-plane / re-layout / resize copies cannot share the GEMM dispatch's shim DMAs (the earlier copy tests had the shim to
   themselves). Re-zeroing must therefore move into the epilogue: core row i handles m-tile `row_step*4 + i`; from the loop counter, the worker's row and RTPs (Wp, H*Wp, tiles per row
   step) the kernel computes each tile's absolute flat row and zeroes rows with `r mod Wp in {0, Wp-1}` or `r >= H*Wp` (one 16-lane mask per 4-row micro-block). Not yet built.
-- Stride-2 plane/re-layout copies (4 convs x 2) and the 2 resizes would run as separate small dispatches (~10 copy dispatches + ~11 GEMM segments per frame, ~21 dispatches; at ~60-100 us of
+- (SUPERSEDED by the next section: copies can run inside the dispatch.) Stride-2 plane/re-layout copies (4 convs x 2) and the 2 resizes would run as separate small dispatches (~10 copy dispatches + ~11 GEMM segments per frame, ~21 dispatches; at ~60-100 us of
   host CPU each that is ~1.3-2 ms per frame, ~4-6% of a core at 30 fps) or on the CPU (~4.5 MB of strided copies per frame). Not yet built or measured as a segmented pipeline,
   including the cost of switching hw contexts between the GEMM and copy designs.
 ### Hazard noted for pad-tile skipping
 A is broadcast across a row's four columns (every worker in a row consumes the same `A_l2l1_fifos[row]`): a column that skips pad tiles via a per-core tile count must still acquire and
 release those A tiles or the whole row blocks, and its B walk must drop the same tiles; the alternative is draining pad-only tiles into a scratch sink region.
 
+### In-dispatch auxiliary copies: feed A from 2 shims (`tools/xdna1/kernels/whole_array_epi_a2c.py`)
+The real constraint is the memtile as well as the shim: per column the memtile S2MM carries A in, B in and the 4-row C join (6/6), and a DDR->DDR copy needs a shim
+MM2S + memtile S2MM + memtile MM2S + shim S2MM. With A fed from 4 shims, compiling the GEMM chain plus a shim->memtile->shim copy fifo on column 2 fails in aiecc:
+"no MemTile on the device has 1 input/1 output DMA channel(s) free: all 4 MemTile(s) are at 24/24 input, 12/24 output channels used". **Decoupling the A shim count from the
+column count** (`a_shims = 2`: two shims fill A, each memtile splits it to 2 rows; `tile_matrices` / `step_transfers` / the A fifo layout take `a_shims`) frees a shim MM2S and a
+memtile S2MM on columns 2-3. Hardware results (M=2048, K=N=128, 8 layers, m=128, epilogue core, `timeout`-wrapped, `xrt-smi` healthy):
+- GEMM alone, A from 2 shims vs 4: identical per-layer errors, 180 runs 0 mismatches, **217 us/layer vs 229 us/layer** (instruction stream 64.8 KB vs 75.3 KB): no cost.
+- GEMM + in-dispatch strided copy (80 rows x 5184 elements from every other row, on column 2, own TaskGroup): **compiles with 0 warnings, copy correct, every GEMM layer verified,
+  180 runs 0 mismatches** (194 us/layer). The copy was issued after the chain in program order; overlap with GEMM transfers is not tested.
+So the stride-2 plane splits / re-layouts and the nearest resize passes can stay inside the single frame dispatch (the segmented ~21-dispatch plan is not needed). The border re-zero stays
+in the epilogue mask (no BDs, no ordering constraint), not because DMA channels are unavailable: a zero-write could also come from a memtile buffer through a free memtile MM2S.
+
+### N_pad > 128 and the tap walk (`tools/xdna1/wide_n.py`)
+A 3x3 tap walk must repeat the whole [dy0, dy1, dy2] sweep per n-pass (R = N_pad / 128); three separate dy fills cannot express that order (one fill's repeat gives dy0 x R, dy1 x R, ...), and
+3R fills per block overrun the 16-BD budget. Only **2 of the 89 3x3 layers** have R > 1 (both stride-2: N=192 and N=256, R=2); 7 1x1 layers have R = 2 (the plain walk's repeat handles those).
+Plan: split those 2 layers into R table entries of N=128 writing adjacent channel ranges (one extra A read each on tiny deep layers).
+
 ### Remaining
-1. Pair test on hardware: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, taps through the arena) against the emulator's golden tensors, using the in-epilogue
-   re-zero; the slotted narrow producer separately.
-2. In-epilogue re-zero (row mask from loop counter + RTPs), mode wiring in the table generator, per-layer table reading `alloc_table.json` (pitch, slots, strided A walks), active-tile
-   mask / scratch sink for pad tiles, residual Add input, SPPF / AvgPool special cases.
-3. Decide the stride-2 / resize copy strategy by measuring a segmented pipeline (GEMM segments + copy dispatches) for host CPU and context-switch cost.
-4. Pipeline the epilogue loop (stock `mm_lut_rows` delayed store) to recover more of the 2.5 ms at m=128.
-5. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks; native layer-0 input path (Cin=4 parity planes).
+1. Pair test on hardware at **m=128**: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, taps through the arena), border re-zero in the epilogue; regenerate the emulator's golden
+   tensors and alloc table with BLK=512 first (spill can reach 511 rows, so guards/offsets must match the hardware buffers), derive the tile -> core order for the mask from the C drain taps, pass
+   R, Wp and H*Wp as RTPs, make the consumer a 3x3 so border pixels exercise the mask, and add the repeated-run checks. Slotted narrow producer separately.
+2. Table generator: modes (identity for 6 head convs), in-epilogue re-zero, `alloc_table.json` (pitch, slots, strided A walks), active-tile mask / scratch sink for pad tiles (A is broadcast across a row's
+   four columns; a skipping column must still acquire/release those A tiles), residual Add input, SPPF / AvgPool special cases, in-dispatch stride-2 / resize copies on columns 2-3 with `a_shims = 2`.
+3. Pipeline the epilogue loop (stock `mm_lut_rows` delayed store) to recover part of the 2.5 ms at m=128.
+4. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks; native layer-0 input path (Cin=4 parity planes).
