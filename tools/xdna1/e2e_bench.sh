@@ -7,7 +7,7 @@ VENV=${VENV:-/work/venv}; WORK=${WORK:-/work}; MODELS=${MODELS:-/models}; IMAGES
 MODEL_NAME=${MODEL_NAME:-yolov9-s-v22-best_320}
 . "$VENV/bin/activate"
 mkdir -p "$WORK/run"
-export PYTHONPATH=$REPO/src FXDNA_BACKEND=xdna1 FXDNA_DATA_DIR=$WORK/run/bench-data FXDNA_MODEL_DIR=$MODELS FXDNA_ENDPOINT=tcp://127.0.0.1:5555 FXDNA_XDNA1_PYTHON=$VENV/bin/python HOSTPASS_BUILD=/tmp FXDNA_OFFLINE=true
+export PYTHONPATH=$REPO/src FXDNA_BACKEND=xdna1 FXDNA_DATA_DIR=$WORK/run/bench-data FXDNA_MODEL_DIR=$MODELS FXDNA_ENDPOINT=tcp://127.0.0.1:5555 FXDNA_XDNA1_PYTHON=$VENV/bin/python FXDNA_OFFLINE=true
 rm -rf "$FXDNA_DATA_DIR"; mkdir -p "$FXDNA_DATA_DIR"
 REF="local://$MODEL_NAME"
 python3 -m frigate_xdna serve > $WORK/run/bench-serve.log 2>&1 &

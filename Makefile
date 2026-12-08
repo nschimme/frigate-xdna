@@ -3,7 +3,7 @@ PY ?= $(VENV)/bin/python
 SRC := $(CURDIR)/src
 UPSTREAM := $(CURDIR)/tests/upstream
 
-.PHONY: test-unit test-contract test-integration test coverage build-native image test-image-offline test-hardware test-frigate-e2e
+.PHONY: build-hostpass test-unit test-contract test-integration test coverage build-native image test-image-offline test-hardware test-frigate-e2e
 
 test-unit:
 	PYTHONPATH=$(SRC):$(CURDIR) $(PY) -m unittest discover -s tests/unit -t . -v
@@ -53,3 +53,8 @@ test-hardware:
 
 test-frigate-e2e:
 	@echo "not yet implemented (Task 05: full Frigate gate)" >&2; exit 3
+
+# Prebuilt XDNA1 host-pass library, shipped next to the module (package-data)
+# so the worker never needs gcc or a writable build directory at runtime.
+build-hostpass:
+	PYTHONPATH=$(SRC) $(PY) -c "from frigate_xdna.backends.xdna1 import hostpass; hostpass.build('$(SRC)/frigate_xdna/backends/xdna1/libhostpass.so')"

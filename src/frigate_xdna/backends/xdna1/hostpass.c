@@ -1,7 +1,7 @@
 /* Host passes of the XDNA1 plan, native, in place on the bf16 arena (uint16 bits).
  * All addressing is passed in by the caller (hostpass.py derives it from the plan);
  * semantics are bit-exact with plan_exec.py.
- * Build: gcc -O3 -march=x86-64-v3 -ffp-contract=off -shared -fPIC hostpass.c -o libhostpass.so -lm
+ * Build: `make build-hostpass` (release) or hostpass.build() (dev fallback)
  */
 #include <math.h>
 #include <stdint.h>

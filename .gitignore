@@ -23,3 +23,4 @@ PLUS_API_KEY
 packaging/vendor-input/
 tools/xdna1/python.path
 src/frigate_xdna/backends/xdna1/python.path
+src/frigate_xdna/backends/xdna1/libhostpass.so

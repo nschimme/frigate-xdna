@@ -26,26 +26,51 @@ class Map(ctypes.Structure):
     ]
 
 
-def _lib(path=None):
+GCC_FLAGS = ("-O3", "-march=x86-64-v3", "-ffp-contract=off", "-shared", "-fPIC")
+
+
+def build(out):
+    """Compile hostpass.c to `out` (the release build and the dev fallback)."""
     src = os.path.join(_here, "hostpass.c")
-    so = path or os.path.join(
-        os.environ.get("HOSTPASS_BUILD", "/tmp"), "libhostpass.so"
-    )
-    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
-        subprocess.check_call(
-            [
-                "gcc",
-                "-O3",
-                "-march=x86-64-v3",
-                "-ffp-contract=off",
-                "-shared",
-                "-fPIC",
-                src,
-                "-o",
-                so,
-                "-lm",
-            ]
+    subprocess.check_call(["gcc", *GCC_FLAGS, src, "-o", out, "-lm"])
+
+
+def _private_dir(path):
+    """Create/validate a directory only this user can write: the library
+    built there is loaded into the worker, so it must not be plantable."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.stat(path)
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise RuntimeError(
+            f"{path} must be owned by this user and not group/world-writable"
         )
+    return path
+
+
+def _resolve_so():
+    """Prebuilt libhostpass.so (HOSTPASS_LIB, or next to this module: no
+    compiler needed at runtime); otherwise a dev build in a private dir."""
+    explicit = os.environ.get("HOSTPASS_LIB")
+    if explicit:
+        return explicit
+    packaged = os.path.join(_here, "libhostpass.so")
+    if os.path.exists(packaged):
+        return packaged
+    cache = os.environ.get("HOSTPASS_BUILD") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "frigate-xdna",
+    )
+    so = os.path.join(_private_dir(cache), "libhostpass.so")
+    src = os.path.join(_here, "hostpass.c")
+    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+        tmp = f"{so}.{os.getpid()}.tmp"
+        build(tmp)
+        os.replace(tmp, so)
+    return so
+
+
+def _lib(path=None):
+    so = path or _resolve_so()
     lib = ctypes.CDLL(so)
     for fn in (
         "hp_planes",

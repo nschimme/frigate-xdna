@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -29,13 +30,14 @@ _tool = os.path.abspath(
 )
 class TestNativeHostPasses(unittest.TestCase):
     def test_native_passes_match_numpy_executor_bit_for_bit(self):
-        r = subprocess.run(
-            [sys.executable, _tool],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, HOSTPASS_BUILD=os.environ.get("TMPDIR", "/tmp")),
-            timeout=900,
-        )
+        with tempfile.TemporaryDirectory() as build_dir:
+            r = subprocess.run(
+                [sys.executable, _tool],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, HOSTPASS_BUILD=build_dir),
+                timeout=900,
+            )
         self.assertIn("RESULT: PASS", r.stdout, r.stdout[-2000:] + r.stderr[-2000:])
 
 
@@ -320,3 +322,38 @@ class TestNativeDflAndOps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_ONNX, "hostpass imports plan, which needs numpy only")
+class TestHostpassLibraryResolution(unittest.TestCase):
+    def setUp(self):
+        from frigate_xdna.backends.xdna1 import hostpass
+
+        self.hp = hostpass
+
+    def _env(self, **kw):
+        from unittest import mock
+
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("HOSTPASS_LIB", "HOSTPASS_BUILD")}
+        base.update(kw)
+        return mock.patch.dict(os.environ, base, clear=True)
+
+    def test_explicit_prebuilt_library_wins_without_a_compiler(self):
+        with self._env(HOSTPASS_LIB="/opt/x/libhostpass.so"):
+            self.assertEqual(self.hp._resolve_so(), "/opt/x/libhostpass.so")
+
+    def test_build_dir_must_be_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o777)
+            with self.assertRaises(RuntimeError):
+                self.hp._private_dir(d)
+            os.chmod(d, 0o700)
+            self.assertEqual(self.hp._private_dir(d), d)
+
+    def test_world_writable_tmp_is_refused_as_a_build_dir(self):
+        with self._env(HOSTPASS_BUILD="/tmp"):
+            if os.path.exists(os.path.join(self.hp._here, "libhostpass.so")):
+                self.skipTest("prebuilt library present; no fallback build")
+            with self.assertRaises(RuntimeError):
+                self.hp._resolve_so()
