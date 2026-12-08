@@ -47,14 +47,15 @@ static inline aie::vector<float, 16> silu_lut(aie::vector<float, 16> x) {
   return mul_split(xs, sig);
 }
 
-// Row validity for the border re-zero: flat output row r = (data row y) * wp + x + 1; rows with r % wp in {0, wp - 1}
-// (the left / right border columns) and r >= hwp (bottom border + spill) must be zero for the next 3x3 consumer.
-static inline aie::mask<16> row_mask(int32_t r_first, int32_t wp, int32_t hwp, int32_t mask_on) {
+// Row validity for the border re-zero: a flat output row r with column c = r % wp is valid iff c_lo <= c <= c_hi and r < hwp; everything
+// else (border columns, bottom border, spill) is zeroed for the next consumer. Std layout (wp = W + 2, r = 0 at data (0, -1)): c_lo = 1,
+// c_hi = W; shared-border layout (wp = W + 1, r = 0 at data (0, 0)): c_lo = 0, c_hi = W - 1.
+static inline aie::mask<16> row_mask(int32_t r_first, int32_t wp, int32_t hwp, int32_t mask_on, int32_t c_lo, int32_t c_hi) {
   alignas(64) int32_t lanes[16];
   for (int i = 0; i < 4; i++) {
     int32_t r = r_first + i;
     int32_t c = r % wp;
-    int32_t valid = (!mask_on) || (c != 0 && c != wp - 1 && r < hwp);
+    int32_t valid = (!mask_on) || (c >= c_lo && c <= c_hi && r < hwp);
     for (int j = 0; j < 4; j++)
       lanes[i * 4 + j] = valid;
   }
@@ -71,7 +72,7 @@ void mm_bias_silu_bf16(const float *__restrict acc,
                        const bfloat16 *__restrict btile,
                        bfloat16 *__restrict out, int32_t rows, int32_t mode,
                        int32_t tile_idx, int32_t core_row, int32_t rn,
-                       int32_t wp, int32_t hwp, int32_t mask_on) {
+                       int32_t wp, int32_t hwp, int32_t mask_on, int32_t c_lo, int32_t c_hi) {
   event0();
   aie::set_rounding(aie::rounding_mode::conv_even); // as the stock epilogue's build does (set_rounding_conv_even)
   alignas(32) float bias_lane[8][16];
@@ -85,7 +86,7 @@ void mm_bias_silu_bf16(const float *__restrict acc,
   const int groups = rows * 32 / 128; // 8 micro-tiles (16 elements) per group = 4 rows
   const aie::vector<float, 16> zero_f = aie::zeros<float, 16>();
   for (int g = 0; g < groups; g++) {
-    aie::mask<16> mk = row_mask(r0 + 4 * g, wp, hwp, mask_on);
+    aie::mask<16> mk = row_mask(r0 + 4 * g, wp, hwp, mask_on, c_lo, c_hi);
     if (mode == 0) {
       for (int nb = 0; nb < 8; nb++) {
         aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);

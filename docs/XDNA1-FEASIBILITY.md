@@ -681,11 +681,23 @@ pad-only to the sink), layer 1 = 3x3 reading it as 64 stored channels (zero weig
 border/garbage/spill position**, 100 runs 0 mismatches, 20 changing-input runs worst 5.1e-3, warning-free. Timing in the same session: 1005 us for the pair vs 1494 us for the dense pair (layer 1 has K = 576).
 Not yet needed / built: a partial second pass (N = 192 -> 256, R = 2) splitting each column's drain into per-pass taps (the current code already splits real vs pad passes by `jr`), and the stride-2 layers' split.
 
+### Mask as runtime column bounds, shared-border layout, and the stride-2 `s` kind on hardware (`kernels/unified_gen.py`, `bench_s.py`, `tools/xdna1/plan.py`)
+- The epilogue kernel's border rule is now `valid = c_lo <= r % wp <= c_hi and r < hwp` with `c_lo`, `c_hi` RTPs (11 -> 13 kernel arguments): std layout (wp = W + 2, rows start at data (0,-1)) uses (1, W);
+  the shared-border layout (wp = W + 1, rows start at data (0,0)) uses (0, W-1). Regression on hardware (unified generator, two std 3x3 layers, m=128): layer errors **3.9e-3 / 1.9e-3 (identical to before)**,
+  0 non-zero border values, 60 runs 0 mismatches.
+- Layer kind **`s` (3x3 stride 2 from parity planes)**: for each dy one fill with sizes (3, Cin/32, m, 32), strides (P, 32, 2P, 1) (two pixels per output row) from the odd-row plane O' at `2r` (dy = 0), the even-row
+  plane E at `2r` (dy = 1) and O' at `2r + Wp_in` (dy = 2); output in the shared-border layout (Wo + 1 pitch). Hardware: host-built planes of a 40x40x128 std map, one `s` layer -> 20x20x128: max rel err **2.4e-3**
+  (edges 2.4e-3), **0 non-zero values at any border / garbage / spill position**, 60 runs 0 mismatches, 20 changing-input runs worst 2.7e-3, warning-free, 354 us per layer. This is the first hardware run of the
+  stride-2 addressing (2r / 2r + Wp_in) and of the shared-border layout with the new mask bounds.
+- **`tools/xdna1/plan.py`** is now the single owner of the map geometry (`geo`, `m_pad`, `pix_count`, `max_tap_pixel`) and of the layer-spec format (`LayerSpec`, `table_str`); `unified_gen.py` imports `geo` from it (the refactor produces a
+  byte-identical instruction stream). `tests/unit/test_xdna1_plan.py` (hardware-free, part of `make test-unit`) pins the geometry to the hardware-verified layouts (std 40: Wp 42, O 87, M_pad 2048; shared 20: Wp 21, O 44, 512 rows),
+  checks every tap of every level stays inside the allocated map (levels 10..160, both layouts, m = 64 and 128) and that valid rows never include a border column. Still to move into plan.py: region allocation, slot widths,
+  the packed W blob, the emulator's per-layer golden ops, and `alloc_table.json` emission.
+
 ### Remaining
-1. One `plan.py` (geometry formulas currently live separately in the emulator at BLK = 256, `unified_gen`, and each bench): emits the per-segment layer table, `alloc_table.json` (slot widths rounded up to 32), the packed W blob (bias tile, duplicated Add rows, zero rows for pad / pitch channels, dense grouped
-   convs) and per-layer golden ops (bf16, table SiLU); the harness never re-derives a formula.
-2. Op placement: `s` kind for stride-2 from parity planes (one fill per dy from O'/E/O' with strides (P, 32, 2P, 1)); mask rule as RTPs (c_lo, c_hi, hwp) instead of "c = 0 / c = Wp-1" (the stride-2 output has a shared border; rerun the pair with (1, W) to confirm no regression);
-   host passes at segment boundaries (plane splits fused with the preceding 2x2 AvgPool, shared-border -> std re-layout, nearest resize, the three 5x5 max-pools at 10x10x128); layer 0 with Cin = 4 parity planes (one 32-element chunk per dy, zero weight rows, K = 96, guards zero).
-3. Layer-by-layer harness, inject mode (host writes emulator golden into every region the layer reads, runs one layer, compares; localizes the first failure) then chain mode; start at the stride-1 80x80 block after layer 1 (t, p, slots, Add, narrow N), then `s`, then layer 0.
+1. Finish `plan.py`: region / slot allocation (slot widths rounded up to 32), packed W blob (bias tile, duplicated Add rows, zero rows for pad and pitch channels, dense grouped convs), per-layer golden ops with the table SiLU, `alloc_table.json`;
+   make the emulator use BLK = 512 and import the same geometry.
+2. Host passes at segment boundaries (plane splits fused with the preceding 2x2 AvgPool, shared-border -> std re-layout, nearest resize, the three 5x5 max-pools at 10x10x128); layer 0 with Cin = 4 parity planes (one 32-element chunk per dy, zero weight rows, K = 96, zero guards).
+3. Layer-by-layer harness, inject mode (host writes emulator golden into every region the layer reads, runs one layer, compares) then chain mode; start at the stride-1 80x80 block after layer 1 (t, p, slots, Add, narrow N), then `s` with real planes, then layer 0.
 4. Native input conversion timed with a small C program; native executor (dispatches, host copies, head decode); merge into ~11 segments and time the frame.
 5. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; a runnable sidecar (frigate-xdna provides protocol, cache and tests; the XDNA1 worker and compile backend remain). `a_shims = 2` and the in-dispatch copy fifo are shelved.
