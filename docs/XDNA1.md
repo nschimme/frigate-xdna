@@ -1,26 +1,61 @@
 # AMD XDNA1 NPU (experimental)
 
-Status: **bring-up only.** The container below can see the NPU through XRT. There is no
-inference backend yet, and the NPU may turn out slower than the CPU for these models.
-Frigate already supports Radeon GPUs natively; this work is about the NPU only.
+Status: **experimental, run from source.** One model is verified end to end on one
+host (YOLOv9-S 320, Ryzen 9 7940HS): cold prepare ~10 s, ~41 ms per request,
+~24 requests/s, ~7-8 core-ms of CPU per request. There is **no published image
+yet** and it has **not been run with stock Frigate**, only with a client that
+speaks Frigate's ZMQ wire contract. Numbers, method and caveats:
+[YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md); every engineering decision and
+measurement: [XDNA1-FEASIBILITY.md](XDNA1-FEASIBILITY.md).
+
+XDNA1 is about 4.6x slower per request than XDNA2. Its case is a free NPU that
+takes detection off the CPU and GPU at moderate rates, not speed. Frigate
+already supports Radeon GPUs natively; this work is about the NPU only.
 
 Target hardware: XDNA1 / `RyzenAI-npu1` (Phoenix and Hawk Point, PCI `1022:1502`), for
-example Ryzen 7 7840HS, 7940HS and 8845HS.
+example Ryzen 7 7840HS, 7940HS and 8845HS. Only the 7940HS is tested.
 
-## Approach: no kernel module, no source build
+## Approach: no kernel module, no AMD vendor payload
 
 - The host uses its **in-kernel `amdxdna` driver** (mainline since Linux 6.14). Nothing is
   installed on the host except two small config files (step 2).
 - XRT and its NPU shim come from **distro-signed packages inside a Podman container**.
   Do **not** install AMD's `xrt_plugin*-amdxdna.deb`: it builds a DKMS kernel module and
   installs firmware on the host.
-- Tested on: Debian 13 host, kernel `7.0.14`, firmware `1.5.5.391`, Podman 5.4 rootless.
-  Ubuntu 26.04 (XRT 2.21.75) and Debian trixie-backports (XRT 2.25.0) both detect the NPU.
+- The model is compiled by this repository's own planner and kernels
+  (`tools/xdna1`) with the open **mlir-aie** and **llvm-aie (Peano)** toolchain.
+  The AMD Ryzen AI / FlexMLRT payload used by the XDNA2 path is not involved.
+- Tested on: Debian 13 host (Proxmox kernel `7.0.14-30-pve`), firmware `1.5.5.391`,
+  Podman 5.4 rootless, Ubuntu 26.04 container (XRT 2.21.75). Debian trixie-backports
+  (XRT 2.25.0) also detects the NPU but has no Python bindings.
+
+## What it can run
+
+- **Verified:** `yolov9-s-v22-best_320.onnx` from
+  [dbro/frigate-detector-edgetpu-yolo9](https://github.com/dbro/frigate-detector-edgetpu-yolo9)
+  (18 classes, `[1,3,320,320]` float32 in, `[1,22,2100]` out).
+- **Everything else is untested.** The planner is written for this model's operator
+  set (Conv, SiLU as Sigmoid+Mul, Add, Concat, Slice, Split, AvgPool, MaxPool,
+  Resize) with fixed 320x320 input, and it checks the graph strictly: an operator
+  or attribute it cannot plan (another operator, dilation, other strides or
+  kernels, a different input size, a detect head whose layer names differ) makes
+  `prepare` end as `UNSUPPORTED_CONTRACT` (exit code 5) with the reason in the
+  daemon log, before anything is built; it is never planned around. YOLOv9
+  T/M/C/E, 640 input and Frigate+ models have not been tried.
+- bf16 weights and activations with fp32 accumulation and a table SiLU
+  (int8 post-training quantization lost the detections on this model). Accuracy
+  against ONNX Runtime fp32 on 50 frames: 46/46 reference detections matched.
+- **Work that stays on the CPU, by design.** The image-to-plane split, the
+  parity-plane splits between NPU segments, three max-pools and two resizes
+  (native C, `tools/xdna1/hostpass.c`), the DFL / box-decode head (ONNX Runtime,
+  one thread) and NMS. The worker reports this list in its LOAD status
+  (`explicit_cpu_work`); `fxdna status` does not show it yet. No NPU layer falls
+  back to the CPU.
 
 ## 1. Check the host
 
 ```bash
-scripts/xdna/check_env.sh
+packaging/xdna1/check_env.sh
 ```
 
 You need: PCI device `1022:1502`, `amdxdna` loaded, `/dev/accel/accel0` readable by you
@@ -49,10 +84,10 @@ printf '[Manager]\nDefaultLimitMEMLOCK=infinity\n' \
 Reboot (or fully log out of the desktop and back in). Verify in a **new** terminal:
 `ulimit -Hl` prints `unlimited`.
 
-## 3. Build and run the container
+## 3. Check the NPU from a container
 
 ```bash
-podman build -t xdna-detector -f docker/xdna/Containerfile .
+podman build -t xdna-detector -f packaging/xdna1/Containerfile .
 
 podman run --rm -it \
   --device /dev/accel/accel0 \
@@ -65,8 +100,99 @@ Expected output includes `RyzenAI-npu1 aie2 6x5` and your NPU firmware version.
 
 - `--group-add keep-groups` keeps your `render` group so the container can open the device
   (needs the `crun` OCI runtime, the Podman default on current Debian/Ubuntu).
-- A server inside the container must bind `--endpoint tcp://*:5555`, and you publish it
+- A server inside the container must bind `tcp://0.0.0.0:5555`, and you publish it
   with `-p 5555:5555`. The default `127.0.0.1` is the container's own loopback.
+
+## 4. Run the sidecar from source (development container)
+
+There is no release image yet. This is the setup the measurements were taken in.
+
+```bash
+# the development image: distro XRT + python3-xrt + build tools
+podman build -t xdna-dev -f packaging/xdna1/Containerfile.dev .
+
+# inside a container started like step 3, with the repository mounted:
+python3 -m venv --system-site-packages /work/venv        # system site-packages gives pyxrt
+. /work/venv/bin/activate
+pip install mlir_aie llvm-aie \
+    -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5 \
+    -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
+pip install onnx onnxruntime numpy pyzmq requests
+```
+
+Tested with `mlir-aie 1.4.6.dev116+g0b57a9b`, `llvm-aie 22.0.0.2026120415+f09f544d`,
+`onnx 1.23.2`, `onnxruntime 1.32.0`, `numpy 2.5.5`, Python 3.14.4. Those indexes
+publish nightlies and may no longer carry the exact builds: use the closest ones,
+and re-run the check in step 5. The toolchain is only needed to compile
+(`prepare`); the wheels are installed, never copied into this repository.
+
+Point the worker at the interpreter (the supervisor starts workers with a minimal
+environment): `echo /work/venv/bin/python > tools/xdna1/python.path`. Then:
+
+```bash
+export PYTHONPATH=$PWD/src FXDNA_BACKEND=xdna1 \
+       FXDNA_XDNA1_PYTHON=/work/venv/bin/python \
+       FXDNA_DATA_DIR=/data FXDNA_MODEL_DIR=/models \
+       FXDNA_ENDPOINT=tcp://0.0.0.0:5555 FXDNA_OFFLINE=true
+python3 -m frigate_xdna serve &
+python3 -m frigate_xdna prepare local://yolov9-s-v22-best_320 --wait     # ~10 s, CPU only
+python3 -m frigate_xdna activate local://yolov9-s-v22-best_320 --wait
+python3 -m frigate_xdna health --ready                                  # exit 0 when serving
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FXDNA_BACKEND` | unset (vendor backend) | `xdna1` selects this backend |
+| `FXDNA_XDNA1_PYTHON` | the running interpreter | interpreter that has mlir-aie, llvm-aie, onnx (compile only) |
+| `FXDNA_XDNA1_TOOLS` | `<repo>/tools/xdna1` | planner, kernels, worker |
+| `FXDNA_XDNA1_JOBS` | 4 | parallel instruction-stream builds |
+| `FXDNA_XDNA1_LIBS`, `FXDNA_XDNA1_XRT_ROOT` | `/usr/lib/x86_64-linux-gnu`, `/usr` | XRT locations for the worker child |
+
+`fxdna status` is a read-only offline view and always reports `ready: false`; the
+readiness gate is `fxdna health --ready`.
+
+Frigate (same `model` block as the XDNA2 path in the README; the same ONNX file
+must be visible to Frigate):
+
+```yaml
+detectors:
+  xdna:
+    type: zmq
+    endpoint: tcp://<host>:5555
+model:
+  path: /config/models/yolov9-s-v22-best_320.onnx
+  model_type: yolo-generic
+  width: 320
+  height: 320
+  input_tensor: nchw
+  input_dtype: float
+  labelmap_path: <the label map of the model you exported>
+```
+
+## 5. Verify it
+
+`tools/xdna1/e2e_sidecar.sh` runs serve, prepare, activate, the readiness gate,
+two Frigate-style client connections (detections compared with ONNX Runtime fp32,
+zero-frame and counter checks) in the development container;
+`tools/xdna1/e2e_bench.sh` runs the cold-compile and 300-request benchmark of
+[YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md); `tools/xdna1/e2e_unsupported.sh`
+checks that a model the planner cannot plan is refused. Hardware-free tests run
+with `make test`.
+
+## Behaviour to know
+
+- **Idle wake-up:** the NPU autosuspends after 5 s idle; the first request after
+  that takes ~170-190 ms instead of ~41 ms (Frigate's zmq timeout defaults to 200 ms).
+  Keeping it awake is the operator's trade (idle power vs first-frame latency), for
+  example `echo on` into the NPU's `power/control` on the host.
+- **One NPU context at a time:** switching models retires the worker first. There is
+  no hot swap, and no second model alongside the first.
+- **A hung NPU is a fault, not a retry:** every dispatch waits with a 5 s timeout; on
+  expiry the worker reports `DEVICE_FAULT` and exits, the manager inhibits, and the
+  operator recovers (`fxdna recover`; a module reload needs root).
+- Late replies are never delivered to a later request (replies are matched by request id).
+- `fxdna host-info` with `FXDNA_BACKEND=xdna1` reports the distribution's XRT
+  version and the `xdna1-bf16-v1` recipe.
 
 ## Troubleshooting
 
@@ -77,16 +203,18 @@ Expected output includes `RyzenAI-npu1 aie2 6x5` and your NPU firmware version.
 | `Permission denied` on `/dev/accel/accel0` | Add yourself to `render`, log in again, keep `--group-add keep-groups`. |
 | `ERT_CMD_STATE_ABORT`, mailbox `-22`, "Command bo size too large" | Firmware mismatch. [open-xdna](https://github.com/Scottcjn/open-xdna) pins `1.5.5.391`. |
 | `QUERY_TELEMETRY ... not supported`, `GET_ARRAY -EINVAL` | Driver older than the shim. Seen on kernels ≤ 6.17 with a recent shim. Use an older XRT package. |
-
-## Not covered yet
-
-- The AIE compiler toolchain (`mlir_aie`, `llvm-aie`/Peano, IRON) is not in distro
-  packages. It comes from upstream Python wheels and is only needed for writing kernels.
-- No ONNX Runtime provider exists for XDNA1 on Linux. AMD's Vitis AI provider is documented
-  for Windows only.
+| `hw_context` creation fails (`ENODEV`) | Another process holds the NPU context (a previous worker, a benchmark). Only one exists at a time. |
+| `prepare` ends `UNSUPPORTED_CONTRACT` (exit 5) | The model uses an operator, attribute or shape the XDNA1 planner does not support; the daemon log line `Preparation failed ... reason=UNSUPPORTED_MODEL: ...` names it. |
+| `WORKER_ENV` on activate | The worker's interpreter lacks numpy / onnxruntime / pyxrt: set `tools/xdna1/python.path`. |
+| ~180 ms first request | NPU runtime autosuspend (see above). |
 
 ## Credits and licensing
 
-The bring-up learnings come from [open-xdna](https://github.com/Scottcjn/open-xdna)
-(AGPL-3.0). This repo is MIT, so nothing is copied from it. Steps are reimplemented from
-its documentation.
+The bring-up learnings come from public hardware research:
+[open-xdna](https://github.com/Scottcjn/open-xdna) (AGPL-3.0) and the OGX work (MIT).
+No source from either is copied here. Some files under `tools/xdna1/kernels` are
+adapted from [mlir-aie](https://github.com/Xilinx/mlir-aie) examples (Apache-2.0
+WITH LLVM-exception, Copyright AMD) and keep their notices; the licence text is in
+`licenses/`, and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) lists exactly
+which files, which components are installed at build time and which are not
+shipped. The rest of this repository is MIT.

@@ -24,6 +24,7 @@ BACKEND_ID = "xdna1-bf16-v1"
 RECIPE_ID = "xdna1-bf16-v1"
 TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
 ARTIFACT_COMPAT_ID = "xdna1-artifact-v1"
+UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # printed by compile_model.py
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 
@@ -109,6 +110,7 @@ class Xdna1CompileJob:
     TERMINAL = (
         "PREPARED",
         "COMPILE_FAILED",
+        "UNSUPPORTED_CONTRACT",
         "RESOURCE_EXCEEDED",
         "VALIDATION_FAILED",
         "INTERRUPTED",
@@ -203,13 +205,19 @@ class Xdna1CompileJob:
             )
             return
         timed_out = rc in (-9, 137) and time.monotonic() - t0 >= self._timeout_s
+        detail = json.dumps(done)
+        if rc != 0:
+            # the operator-facing reason: the planner's own message when it
+            # rejected the graph, else the last lines of compiler output
+            marked = [x for x in tail if x.startswith(UNSUPPORTED_MARKER)]
+            detail = (marked[-1] if marked else " | ".join(tail[-3:]))[:400]
         self.result = CompileResult(
             124 if timed_out else rc,
             error="" if rc == 0 else " | ".join(tail[-3:])[:400],
             rai_path=out if rc == 0 and os.path.isfile(out) else "",
             wall_s=time.monotonic() - t0,
             bf16_sha256=done.get("source_sha256", ""),
-            detail=json.dumps(done),
+            detail=detail,
         )
 
     def poll(self, dt_s: float) -> str:
@@ -229,6 +237,9 @@ class Xdna1CompileJob:
         if r is None or r.returncode == 124:
             self.state = "COMPILE_FAILED"
             self.log.append("failed:timeout-or-crash")
+        elif r.detail.startswith(UNSUPPORTED_MARKER):
+            self.state = "UNSUPPORTED_CONTRACT"
+            self.log.append(f"unsupported:{r.detail}")
         elif r.returncode != 0 or not r.rai_path:
             self.state = "COMPILE_FAILED"
             self.log.append(f"failed:rc={r.returncode}:{r.error}")

@@ -8,6 +8,6 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/detector
-COPY scripts/xdna/check_env.sh scripts/xdna/check_env.sh
+COPY packaging/xdna1/check_env.sh packaging/xdna1/check_env.sh
 
-CMD ["scripts/xdna/check_env.sh"]
+CMD ["packaging/xdna1/check_env.sh"]

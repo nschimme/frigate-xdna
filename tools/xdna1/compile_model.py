@@ -15,6 +15,7 @@ from onnx import shape_inference
 
 # Builds of one plan differ only in xclbin build metadata (header timestamps / UUIDs, ~60 bytes measured); anything beyond this many bytes is a different design.
 MAX_XCLBIN_METADATA_DIFF = 128
+UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"          # the job manager maps this to the UNSUPPORTED_CONTRACT state
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import make_artifact
@@ -56,10 +57,15 @@ def main(src, workdir, out, jobs=4):
     t0 = time.time()
     model = shape_inference.infer_shapes(onnx.load(src))
     say("PLANNING")
-    P = plan_model.build(model, 128)
-    errs = plan_model.check(P)
+    try:
+        P = plan_model.build(model, 128)
+        errs = plan_model.check(P)
+    except plan_model.PlanError as e:
+        raise SystemExit(f"{UNSUPPORTED_MARKER} {e}")
+    except Exception as e:  # noqa: BLE001 - a graph the planner cannot handle must say so, not crash with a traceback
+        raise SystemExit(f"{UNSUPPORTED_MARKER} the planner could not plan this graph ({type(e).__name__}: {e})")
     if errs:
-        raise SystemExit(f"plan static check failed: {errs[:3]}")
+        raise SystemExit(f"{UNSUPPORTED_MARKER} plan static check failed: {errs[:3]}")
     args = plan_model.generator_args(P)
     say("PLANNED", layers=len(P.layers), segments=len(P.segments))
     streams, xclbins = {}, {}

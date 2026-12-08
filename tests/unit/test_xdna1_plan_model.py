@@ -100,7 +100,7 @@ def _tiny_model():
     g = helper.make_graph(
         nodes,
         "tiny",
-        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 40, 40])],
+        [helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 3, 320, 320])],
         [helper.make_tensor_value_info(out, TensorProto.FLOAT, None)],
         inits,
     )

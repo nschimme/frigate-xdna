@@ -94,10 +94,78 @@ def stored_weights(w_dense, li):
     return out
 
 
+class PlanError(ValueError):
+    """The graph uses something the XDNA1 planner does not support (reported by `prepare`; never silently planned around)."""
+
+
+NPU_OPS = {"Conv", "Add", "Concat", "Slice", "Split", "AveragePool", "MaxPool", "Resize"}
+
+
+def _attr(n, name, default=None):
+    for a in n.attribute:
+        if a.name == name:
+            from onnx import helper
+            return helper.get_attribute_value(a)
+    return default
+
+
+def validate(model, nodes, init):
+    """Strict check of everything the planner assumes. `nodes` are the nodes it will plan (SiLU pairs folded, detect head excluded); raises PlanError naming the first problem."""
+    g = model.graph
+    ins = [i for i in g.input if i.name not in init]
+    if len(ins) != 1 or [d.dim_value for d in ins[0].type.tensor_type.shape.dim] != [1, 3, 320, 320] or ins[0].type.tensor_type.elem_type != 1:
+        raise PlanError("input must be a single float32 tensor of shape [1,3,320,320]")
+    if ins[0].name != "images":
+        raise PlanError(f"input must be named 'images' (found {ins[0].name!r})")
+    produced = {o for n in g.node for o in n.output}
+    for n in nodes:
+        t, name = n.op_type, n.name or n.output[0]
+        if t == "Conv" and n.input[1] in init and init[n.input[1]].shape[:2] == (1, 16):
+            continue                                        # the DFL expectation conv: part of the CPU head (build() skips it too)
+        if t not in NPU_OPS:
+            raise PlanError(f"operator {t} (node {name}) is not supported on the NPU path; only {sorted(NPU_OPS)} (plus SiLU = Sigmoid*x) can be planned before the detect head")
+        if any(i and i not in produced and i not in init and i != "images" for i in n.input):
+            raise PlanError(f"node {name} has an input that is neither an initializer nor produced by the graph")
+        if t == "Conv":
+            if len(n.input) != 3 or n.input[1] not in init or n.input[2] not in init:
+                raise PlanError(f"Conv {name}: needs constant weights and a constant bias")
+            w = init[n.input[1]]
+            kh, kw = w.shape[2], w.shape[3]
+            strides = list(_attr(n, "strides", [1, 1])); pads = list(_attr(n, "pads", [0, 0, 0, 0]))
+            if _attr(n, "auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+                raise PlanError(f"Conv {name}: auto_pad is not supported")
+            if list(_attr(n, "dilations", [1, 1])) != [1, 1]:
+                raise PlanError(f"Conv {name}: dilation is not supported")
+            if kh != kw or kh not in (1, 3):
+                raise PlanError(f"Conv {name}: kernel {kh}x{kw} is not supported (1x1 or 3x3)")
+            if pads != ([0] * 4 if kh == 1 else [1] * 4):
+                raise PlanError(f"Conv {name}: padding {pads} is not supported (0 for 1x1, 1 for 3x3)")
+            if strides not in ([1, 1], [2, 2]) or (strides == [2, 2] and kh != 3):
+                raise PlanError(f"Conv {name}: strides {strides} are not supported (1, or 2 with a 3x3 kernel)")
+            groups = _attr(n, "group", 1)
+            if w.shape[0] % groups or w.shape[1] * groups > 4096:
+                raise PlanError(f"Conv {name}: group {groups} does not fit the weights")
+        elif t == "AveragePool":
+            if list(_attr(n, "kernel_shape", [])) != [2, 2] or list(_attr(n, "strides", [1, 1])) != [1, 1] or any(_attr(n, "pads", [0, 0, 0, 0])) or _attr(n, "ceil_mode", 0):
+                raise PlanError(f"AveragePool {name}: only 2x2, stride 1, no padding (followed by a stride-2 3x3 Conv) is supported")
+        elif t == "MaxPool":
+            if list(_attr(n, "kernel_shape", [])) != [5, 5] or list(_attr(n, "strides", [1, 1])) != [1, 1] or list(_attr(n, "pads", [0, 0, 0, 0])) != [2, 2, 2, 2] or _attr(n, "ceil_mode", 0):
+                raise PlanError(f"MaxPool {name}: only 5x5, stride 1, padding 2 is supported")
+        elif t == "Resize":
+            scales = init.get(n.input[2]) if len(n.input) > 2 else None
+            if _attr(n, "mode", b"nearest") not in (b"nearest", "nearest") or scales is None or [float(v) for v in scales] != [1.0, 1.0, 2.0, 2.0]:
+                raise PlanError(f"Resize {name}: only nearest-neighbour x2 with constant scales is supported")
+        elif t == "Concat" and _attr(n, "axis", 1) != 1:
+            raise PlanError(f"Concat {name}: only the channel axis is supported")
+        elif t in ("Slice", "Split") and (_attr(n, "axis", 1) != 1 if t == "Split" else not (len(n.input) >= 4 and n.input[3] in init and [int(v) for v in init[n.input[3]]] == [1])):
+            raise PlanError(f"{t} {name}: only the channel axis is supported")
+
+
 def build(model, m=128):
     g, init, shapes, silu, skip = _graph(model)
     P = ModelPlan()
     nodes = [n for n in g.node if n.name not in skip and "/model.29/" not in n.name or (n.op_type == "Conv" and "/model.29/" in n.name)]
+    validate(model, nodes, init)
     # ---- 1. stored channel maps (li) in graph order ----------------------------------------------------------
     slots = {}            # tensor -> Slot
     def level_of(t):

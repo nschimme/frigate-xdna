@@ -2,6 +2,11 @@
 # Copyright (C) 2024-2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
+# Modified for frigate-xdna (XDNA1 backend, tools/xdna1): derived from the mlir-aie
+# programming example matrix_multiplication/whole_array. The changes (shapes, table-driven
+# layers, fused epilogue, address walks, segmentation) are recorded in this
+# repository's git history. Licence text: licenses/Apache-2.0-with-LLVM-exception.txt
+#
 """Whole-array matrix multiply — IRON API design with ``@iron.jit`` compilation.
 
 A 4xN_cols AIE array computes ``C = A @ B`` (optionally with ``B`` column-major

@@ -85,6 +85,44 @@ https://github.com/blakeblackshear/frigate/blob/v0.18.0-rc2/LICENSE
 
 MIT licence for copied Frigate source/tests; not a licence for AMD components or private model weights.
 
+## S9 — mlir-aie (XDNA1 kernels and toolchain)
+
+Repository: `Xilinx/mlir-aie`. Wheel `mlir_aie 1.4.6.dev116+g0b57a9b` from
+`https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5`
+(nightly index; builds move).
+
+Establishes the IRON Python API, the `matrix_multiplication/whole_array`
+example and the `aie_kernels` sources that `tools/xdna1/kernels` derives from,
+and the AIE API headers (MIT). Licence: Apache-2.0 WITH LLVM-exception (the
+wheel ships the text; copied to `licenses/`). Files derived from it are listed in
+`THIRD_PARTY_NOTICES.md`.
+
+## S10 — llvm-aie / Peano (XDNA1 compiler)
+
+Repository: `Xilinx/llvm-aie`, wheel `llvm-aie 22.0.0.2026120415+f09f544d`
+from `https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly`.
+
+The AIE2 LLVM compiler used by `aiecc` to build the core programs. The wheel
+carries no licence file or metadata; the licence (Apache License v2.0 with LLVM
+Exceptions) was read from the source repository at commit `f09f544d`
+(`llvm/LICENSE.TXT`).
+
+## S11 — XDNA1 target model
+
+`dbro/frigate-detector-edgetpu-yolo9`, file `yolov9-s-v22-best_320.onnx`,
+SHA-256 `50a97658a7522187260f4f9f8ab71b0db2eecea23f6111127492b62b524b3bd7`.
+
+The only model measured on XDNA1 (`docs/YOLOV9-320-XDNA1.md`). Repository MIT;
+the weights derive from WongKinYiu/yolov9 (GPL-3.0). Supplied by the user at
+run time, not stored in this repository.
+
+## S12 — XDNA1 device and driver behaviour
+
+Observed, not documented by a vendor source: the 5 s runtime autosuspend and
+its resume cost, the single hardware-context limit, shim DMA buffer-descriptor
+limits and the memlock requirement are measurements on the O-005 host and are
+recorded with their evidence in `docs/XDNA1-FEASIBILITY.md`.
+
 ## Local experimental evidence (supplied by the user)
 
 These paths are on the user's worker/host-backed data, not files inspected in this spec-writing environment. Task 01 must import the underlying exact manifests/reports before claiming reproduction:

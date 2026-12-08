@@ -153,7 +153,7 @@ def collect_host_info(sys_root: str = SYS_ROOT) -> dict:
             "frigate_xdna": ident["version"],
             "revision": ident["revision"],
             "channel": ident["channel"],
-            "embedded": embedded_runtime(),
+            "embedded": embedded_runtime(os.environ.get("FXDNA_BACKEND")),
         },
         "note": "passive sysfs/procfs read; no NPU context, no "
                 "xrt-smi, no device reset; appliance runtime is "

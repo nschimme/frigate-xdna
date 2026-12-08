@@ -13,7 +13,9 @@ motion and resizing still happen on your CPU/GPU as Frigate configures.
 - No AMD SDK or manual XDNA compilation
 
 Tested on Ryzen AI Max 300 (Strix Halo) with Frigate 0.18. Other XDNA2
-chips are untested; XDNA1 is unsupported. Power draw has not been measured.
+chips are untested. Power draw has not been measured on XDNA2. **XDNA1
+(Ryzen 7040/8040, Phoenix / Hawk Point) is experimental, runs through a
+separate backend and is much slower; see [XDNA1](#xdna1-experimental).**
 
 ## Requirements
 
@@ -205,8 +207,50 @@ use it when your aggregate detection demand fits that budget. E works, but it's 
 - [Compatibility](docs/COMPATIBILITY.md): observed working/failing host stacks, and how to report yours
 - [Development](docs/DEVELOPMENT.md): `make test` runs without an NPU, SDK or key
 
+## XDNA1 (experimental)
+
+Ryzen AI 7040 / 8040 (Phoenix / Hawk Point, PCI `1022:1502`) has a separate
+open backend, selected with `FXDNA_BACKEND=xdna1`. It needs no AMD vendor
+payload and no DKMS module: the host's in-kernel `amdxdna` driver, the
+distribution's XRT userspace and the open mlir-aie / Peano toolchain are
+enough. It is hand-written bf16 kernels with fp32 accumulation, not AMD's
+compiler stack, so it is narrower than the path above.
+
+YOLOv9-S 320, same protocol as [the XDNA2 scaling report](docs/YOLOV9-320-SCALING.md)
+(sequential, N=300 after 20 warmups, one fixed tensor over ZMQ):
+
+| | XDNA2, Strix Halo | XDNA1, Ryzen 9 7940HS |
+|---|---:|---:|
+| ZMQ p50 / p95 / p99 | 8.98 / 9.66 / 10.38 ms | 40.6-42.0 / 42.8-45.3 / 44.4-48.5 ms |
+| Sustained requests/s | 110.3 | 23.5-24.3 |
+| Cold compile | 547 s | ~10 s |
+| Peak RSS while compiling | 1.88 GiB | ~1.4 GiB |
+| `.rai` size | 17.1 MB | 25.0 MB |
+| Sidecar CPU per request | not measured | 7.3-8.2 core-ms |
+| Power over idle | not measured | +2 to +5 W (noisy sensor) |
+
+XDNA1 is about 4.6x slower per request than XDNA2. For comparison on the
+XDNA1 host's CPU, ONNX Runtime needs 46 core-ms per frame on one thread
+(46 ms) or 63 core-ms on four threads (20 ms), and draws +11.5 W / +20.5 W over
+idle flat out against about +4 W for the NPU path, so the case for it is a
+free NPU that takes detection off the CPU and GPU at roughly 24 detections
+per second, not speed. Accuracy against ONNX Runtime fp32 on 50 frames: 46/46
+reference detections matched, IoU mean 0.997.
+
+What these numbers are not: one model (dbro's 18-class YOLOv9-S 320, not the
+80-class export above), one host, a protocol stand-in client rather than stock
+Frigate, and no soak. Other YOLOv9 sizes, 640 and Frigate+ models are untested
+and the planner refuses graphs it cannot plan at `prepare`. The first request
+after the NPU has been idle for more than about 5 s (runtime autosuspend) takes
+roughly 170-190 ms instead of 41 ms. Power came from the whole-APU sensor on a
+busy host; power on the Radeon 780M running the same model was not measured.
+Details, method, caveats and how to reproduce: [docs/YOLOV9-320-XDNA1.md](docs/YOLOV9-320-XDNA1.md)
+and [docs/XDNA1.md](docs/XDNA1.md).
+
 ## License
 
 Project source is MIT (`LICENSE`). The image also contains
 third-party and AMD binaries under their own terms. See
-`THIRD_PARTY_NOTICES.md` and `/opt/fxdna/legal` in the image.
+`THIRD_PARTY_NOTICES.md` and `/opt/fxdna/legal` in the image. The XDNA1
+backend contains files derived from mlir-aie (Apache-2.0 WITH LLVM-exception,
+`licenses/`); `THIRD_PARTY_NOTICES.md` lists them.

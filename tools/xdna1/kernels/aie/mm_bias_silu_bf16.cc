@@ -3,6 +3,9 @@
 // SiLU (table tanh, as in mm_activation_epilogue.cc) -> bf16, same micro-tile order in and out.
 // Derived from mlir-aie aie_kernels/transformer/mm_activation_epilogue.cc
 // (Copyright (C) 2026 Advanced Micro Devices, Inc., SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception).
+// Modified for frigate-xdna (XDNA1 backend): bias row read from an extra B tile, bf16 store, border mask,
+// RTP-driven tile geometry; changes are recorded in this repository's git history.
+// Licence text: licenses/Apache-2.0-with-LLVM-exception.txt
 //===----------------------------------------------------------------------===//
 #include "aie_kernel_utils.h"
 #include "common/activations.h"

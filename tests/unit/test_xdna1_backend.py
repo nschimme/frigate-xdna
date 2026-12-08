@@ -23,6 +23,9 @@ print(json.dumps({"phase": "PLANNING"}), flush=True)
 if mode == "fail":
     print("boom: plan static check failed", flush=True)
     raise SystemExit(1)
+if mode == "unsupported":
+    print("UNSUPPORTED_MODEL: operator Relu (node n1) is not supported", flush=True)
+    raise SystemExit(1)
 if mode == "hang":
     import time
     time.sleep(60)
@@ -106,6 +109,17 @@ class TestXdna1Backend(unittest.TestCase):
         self.assertIn("boom", job.result.error)
         self.assertEqual(job.result.rai_path, "")
 
+    def test_planner_rejection_is_an_unsupported_contract_with_its_reason(self):
+        job = self._job("unsupported")
+        self.assertEqual(_drive(job), "UNSUPPORTED_CONTRACT")
+        self.assertIn("operator Relu", job.result.detail)
+        self.assertEqual(job.result.rai_path, "")
+
+    def test_failure_detail_carries_the_compiler_output_not_the_success_summary(self):
+        job = self._job("fail")
+        _drive(job)
+        self.assertIn("boom", job.result.detail)
+
     def test_timeout_kills_the_compiler_and_fails(self):
         job = self._job("hang", timeout_s=1.0)
         self.assertEqual(_drive(job), "COMPILE_FAILED")
@@ -116,6 +130,18 @@ class TestXdna1Backend(unittest.TestCase):
         self.assertEqual(job.phase, "QUEUED")
         _drive(job)
         self.assertEqual(job.phase, "PREPARED")
+
+
+class TestRuntimeReport(unittest.TestCase):
+    def test_host_info_reports_the_distro_runtime_for_xdna1(self):
+        from frigate_xdna.runtime_versions import embedded_runtime
+
+        rt = embedded_runtime("xdna1")
+        self.assertEqual(rt["recipe"], "xdna1-bf16-v1")
+        self.assertEqual(rt["flexmlrt"], "n/a")
+        self.assertEqual(rt["xrt"], rt["xdna_shim"])
+        # default (vendor appliance) report is unchanged
+        self.assertEqual(embedded_runtime()["recipe"], "bf16-vaiml-v1")
 
 
 class TestSupervisorSelection(unittest.TestCase):
