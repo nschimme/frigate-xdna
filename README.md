@@ -224,7 +224,7 @@ YOLOv9-S 320, same protocol as [the XDNA2 scaling report](docs/YOLOV9-320-SCALIN
 | ZMQ p50 / p95 / p99 | 8.98 / 9.66 / 10.38 ms | 40.6-42.0 / 42.8-45.3 / 44.4-48.5 ms |
 | Sustained requests/s | 110.3 | 23.5-24.3 |
 | Cold compile | 547 s | ~10 s |
-| Peak RSS while compiling | 1.88 GiB | ~1.4 GiB |
+| Peak RSS while compiling | 1.88 GiB | 1.4-2.0 GiB |
 | `.rai` size | 17.1 MB | 25.0 MB |
 | Sidecar CPU per request | not measured | 7.3-8.2 core-ms |
 | Power over idle | not measured | +2 to +5 W (noisy sensor) |

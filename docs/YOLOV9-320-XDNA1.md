@@ -52,8 +52,9 @@ MaxPool, Resize). From
 
 ## Results
 
-Four complete cold-compile + benchmark runs (the first used a frame with no
-detectable object, so it has no person check):
+Five complete cold-compile + benchmark runs (the first used a frame with no
+detectable object, so it has no person check; run 5 is on the final commit, in a
+fresh container image, a fresh venv and an empty work directory):
 
 | Run | Cold prepare | Peak RSS (compile tree) | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | Sidecar CPU (core-ms/req) | Person top | Errors |
 |---|---|---|---|---|---|---|---|---|
@@ -61,8 +62,9 @@ detectable object, so it has no person check):
 | 2 | 9.5 s | 1409 MiB | 25.0 | 41.59 / 44.73 / 47.69 | 23.7 | 8.0 | 0.914 | none |
 | 3 | 10.1 s | 1412 MiB | 25.0 | 41.33 / 44.64 / 46.91 | 23.8 | 7.8 | 0.914 | none |
 | 4 | 9.5 s | 1413 MiB | 25.0 | 40.62 / 42.79 / 44.36 | 24.3 | 7.3 | 0.914 | none |
+| 5 | 10.5 s | 1968 MiB (50 processes) | 25.0 | 41.27 / 44.11 / 48.12 | 23.9 | 7.8 | 0.914 | none |
 
-* **Latency 40.6-42.0 ms p50, 23.5-24.3 req/s sustained.** For comparison,
+* **Latency 40.6-42.0 ms p50, 23.5-24.3 req/s sustained over the five runs.** For comparison,
   YOLOv9-S 320 on Strix Halo (XDNA2) is 8.98 ms p50 / 110.3 req/s: the XDNA1
   path is about 4.6x slower per request. The two paths differ in hardware and
   in software (this backend is hand-written bf16 kernels on 16 compute tiles,
@@ -73,7 +75,9 @@ detectable object, so it has no person check):
   max-pool, resize, head decode, NMS) and ~3 ms is ZMQ and the manager /
   worker process hops.
 * **Cold prepare ~10 s** (the XDNA2 reports above: 7-16 minutes), peak summed RSS of
-  the compile process tree ~1.4 GiB (sum of per-process RSS, an upper bound).
+  the compile process tree 1.4-2.0 GiB (sum of per-process RSS, an upper bound; the
+  first compile in a fresh venv spawned more helper processes than the warm-cache
+  runs).
   The compile runs on the CPU only and never opens the NPU.
 * "Person top" is the highest score of class 0 on the crop
   `000000002685.jpg` (COCO val); ONNX Runtime fp32 gives 0.913 on the same
@@ -199,8 +203,8 @@ Test/workload
   protocol:          cold prepare; known-crop person check; N=300 +
                      20 warmup sequential fixed-tensor requests, 4 runs
   results:           p50 40.6-42.0 ms, p95 42.8-45.3, p99 44.4-48.5;
-                     23.5-24.3 req/s; cold prepare 9.5-10.1 s; compile
-                     tree peak RSS ~1.41 GiB; sidecar CPU 7.3-8.2
+                     23.5-24.3 req/s; cold prepare 9.5-10.5 s; compile
+                     tree peak RSS 1.4-2.0 GiB; sidecar CPU 7.3-8.2
                      core-ms/request; person top 0.914 (ONNX Runtime
                      fp32: 0.913)
   correctness:       52/52 reference detections matched over two

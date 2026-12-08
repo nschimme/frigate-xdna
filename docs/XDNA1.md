@@ -105,34 +105,45 @@ Expected output includes `RyzenAI-npu1 aie2 6x5` and your NPU firmware version.
 
 ## 4. Run the sidecar from source (development container)
 
-There is no release image yet. This is the setup the measurements were taken in.
+There is no release image yet. This is the setup the measurements were taken in,
+executed exactly as written below on a clean image, a clean venv and an empty work
+directory.
 
 ```bash
 # the development image: distro XRT + python3-xrt + build tools
 podman build -t xdna-dev -f packaging/xdna1/Containerfile.dev .
 
-# inside a container started like step 3, with the repository mounted:
+# a shell in it with the layout the scripts expect (see the header of the script):
+#   /src = this repository, /work = scratch, /models = your ONNX files, /images = sample images
+MODELS_DIR=/path/to/onnx-files IMAGES_DIR=/path/to/sample-images tools/xdna1/dev-container.sh
+```
+
+Inside the container (the NPU device, `--group-add keep-groups` and the memlock limit
+are set by the launcher):
+
+```bash
 python3 -m venv --system-site-packages /work/venv        # system site-packages gives pyxrt
 . /work/venv/bin/activate
-pip install mlir_aie llvm-aie \
+pip install "mlir_aie==1.4.6.dev116+g0b57a9b" "llvm-aie==22.0.0.2026120415+f09f544d" \
     -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5 \
     -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
 pip install onnx onnxruntime numpy pyzmq requests
+pip install opencv-python-headless        # only the check and benchmark scripts need it
+echo /work/venv/bin/python > tools/xdna1/python.path   # the worker starts with a minimal environment
 ```
 
-Tested with `mlir-aie 1.4.6.dev116+g0b57a9b`, `llvm-aie 22.0.0.2026120415+f09f544d`,
-`onnx 1.23.2`, `onnxruntime 1.32.0`, `numpy 2.5.5`, Python 3.14.4. Those indexes
-publish nightlies and may no longer carry the exact builds: use the closest ones,
-and re-run the check in step 5. The toolchain is only needed to compile
-(`prepare`); the wheels are installed, never copied into this repository.
+Those two wheel indexes publish nightlies; the pinned builds were still available on
+the day of the last run (2026-12-08). If they disappear, use the closest builds and
+re-run step 5. The toolchain is only needed to compile (`prepare`); the wheels are
+installed, never copied into this repository. Other versions tested with:
+`onnx 1.23.2`, `onnxruntime 1.32.0`, `numpy 2.5.5`, `pyzmq 27.3.0`, Python 3.14.4.
 
-Point the worker at the interpreter (the supervisor starts workers with a minimal
-environment): `echo /work/venv/bin/python > tools/xdna1/python.path`. Then:
+Run the daemon (`/models` holds `yolov9-s-v22-best_320.onnx`):
 
 ```bash
-export PYTHONPATH=$PWD/src FXDNA_BACKEND=xdna1 \
+export PYTHONPATH=/src/src FXDNA_BACKEND=xdna1 \
        FXDNA_XDNA1_PYTHON=/work/venv/bin/python \
-       FXDNA_DATA_DIR=/data FXDNA_MODEL_DIR=/models \
+       FXDNA_DATA_DIR=/work/data FXDNA_MODEL_DIR=/models \
        FXDNA_ENDPOINT=tcp://0.0.0.0:5555 FXDNA_OFFLINE=true
 python3 -m frigate_xdna serve &
 python3 -m frigate_xdna prepare local://yolov9-s-v22-best_320 --wait     # ~10 s, CPU only
@@ -171,13 +182,20 @@ model:
 
 ## 5. Verify it
 
-`tools/xdna1/e2e_sidecar.sh` runs serve, prepare, activate, the readiness gate,
-two Frigate-style client connections (detections compared with ONNX Runtime fp32,
-zero-frame and counter checks) in the development container;
-`tools/xdna1/e2e_bench.sh` runs the cold-compile and 300-request benchmark of
-[YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md); `tools/xdna1/e2e_unsupported.sh`
-checks that a model the planner cannot plan is refused. Hardware-free tests run
-with `make test`.
+Inside the container, from `/src`:
+
+```bash
+tools/xdna1/e2e_sidecar.sh     # serve, prepare, activate, readiness gate, two Frigate-style client
+                               # connections (detections vs ONNX Runtime fp32, zero-frame and counter
+                               # checks): expect "RESULT: PASS" twice, success == frames, exit code 0
+tools/xdna1/e2e_bench.sh       # cold compile + the 300-request benchmark of YOLOV9-320-XDNA1.md
+tools/xdna1/e2e_unsupported.sh # a model the planner cannot plan must be refused (exit 5)
+```
+
+The scripts read `MODELS` (`/models`), `IMAGES` (`/images`), `WORK` (`/work`), `VENV`
+(`/work/venv`) and `MODEL_NAME` (`yolov9-s-v22-best_320`) from the environment. The check
+images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a person
+(`BENCH_IMAGE`). Hardware-free tests run on the host with `make test`.
 
 ## Behaviour to know
 
