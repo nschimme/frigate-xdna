@@ -32,8 +32,13 @@ NIMG = int(os.environ.get("NIMG", "3"))
 BLK = 256  # m=64 * 4 rows
 
 
+FP32 = bool(os.environ.get("FP32"))   # identity "bf16": isolates index math from rounding drift
+
+
 def bf16(a):
     a = np.ascontiguousarray(a, dtype=np.float32)
+    if FP32:
+        return a
     u = a.view(np.uint32)
     return ((u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000).view(np.float32)
 

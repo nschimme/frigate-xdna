@@ -395,8 +395,10 @@ outputs in float. Results on 8 COCO frames (calibration-free; bf16 weights and a
 - **13 / 13 reference detections matched (IoU > 0.5)** against ORT fp32 (score >= 0.6 reference, >= 0.3 test);
   head output max rel err 2.9e-2 .. 5.0e-2 per frame.
 - All 139 convs/SiLU outputs compared per layer against ORT fp32 (cumulative, fed by the emulator's own earlier layers):
-  median max-rel-err 3.1e-2, worst 1.9e-1 (detect-head branch tensors); no O(1) error anywhere, so the index math of
-  every op below is right. Per-layer tensors are the golden references for NPU verification.
+  median max-rel-err 3.1e-2, worst 1.9e-1 (detect-head branch tensors). With bf16 rounding disabled (`FP32=1`, 2 frames) **every
+  one of the 139 layers is within 9.6e-6 of ORT fp32 (median 1.3e-6) and 4/4 detections match**, so the flat-layout index
+  math is proven for all ops (edges included) and the 1.9e-1 above is bf16 drift, not a bug. Per-layer tensors from this
+  emulator are the golden references for NPU verification.
 - Ops per frame: conv1x1 s1 47 (+3 grouped), conv3x3 s1 81 (+3 grouped), conv3x3 s2 5, add 30, avgpool 3, maxpool 5x5 3,
   resize 2, concat 19, slice 12.
 
@@ -408,7 +410,7 @@ Mechanism status (proven on hardware vs still to prove):
 | border/garbage/spill re-zeroing before 3x3/pool consumers | NEW: core-side mask (needs tile row index) or one strided zero-write per layer |
 | fp32 accumulate + SiLU (table tanh) + bf16 cast | NEW core; L1 budget at m=128 = 52 KB of 64 KB (epilogue kernel exists f32->f32) |
 | residual Add (30) | NEW: second input stream into the epilogue, or K-concat |
-| stride-2 conv (5, incl. 26112-row layer 0) | NEW: parity-plane per-row pass + shared-border output + per-row re-layout (~934 rows of DDR->DDR transfers per frame) |
+| stride-2 conv (5, incl. 26112-row layer 0) | NEW: parity-plane per-row pass + shared-border output + per-row re-layout (an earlier estimate of ~934 per-row transfers was wrong: each plane build is one affine strided DDR->DDR walk, `[H/2, Wp, C]` with source strides `[2*Wp*C, C, 1]` (odd plane offset by Wp*C), and the re-layout is one `[Ho, Wo, C]` copy from stride (Wo+1)*C to (Wo+2)*C; resize uses zero-stride dimensions. That is ~2-3 strided copies per stride-2 layer, ~3 MB per frame, to be measured on NPU1) |
 | AvgPool 2x2 s1 (3) | NEW core mode (4 flat taps) or fold into weights (boundary row/col differs) |
 | MaxPool 5x5 s1 (3) | NEW: needs -inf pad (zero borders would win over negative SiLU outputs) |
 | nearest resize x2 (2) | NEW per-row duplicate pass (~30 rows) |
@@ -416,3 +418,19 @@ Mechanism status (proven on hardware vs still to prove):
 | conv reading a channel slice | 10 1x1 convs (strided A walk) and **1 of 89** 3x3 convs (Cin=32 of 64 at 80x80; would need 9 fills, over the 16-BD limit) |
 | grouped convs (6) | dense block-diagonal weights (K x4), no new mechanism |
 Layer 0 (Cin=3) remains host-prepared: planned as Cin=4 parity planes written directly by native input conversion.
+
+### Slot hazards (`tools/xdna1/slot_hazards.py`)
+Tensors that feed a Concat are written into channel slots (pixel stride Ctot), and Slice/Split outputs are read as channel
+ranges, so a reader loses "3*Cin contiguous". Counting readers of Concat-input tensors outside the detect head: 20 1x1
+convs (strided A walk, fine), **2 3x3 convs** (both at 80x80, Cin = 32 of a 64-wide map, `/m/model.2`), **3 MaxPool** (SPPF
+at 10x10) and **2 AveragePool** (neck downsample); plus 1 3x3 conv reading a Slice output (the same 80x80 layer family).
+Only those few readers need a workaround: read the full-width map with zero weight rows (doubles MACs on three small
+layers), or drain twice (slot + contiguous copy); the SPPF pools can run chained in one core on the 25.6 KB 10x10 map
+with explicit bounds (-inf padding for free); AvgPool 2x2 can be a fixed-weight GEMM (K = 4*Cin) through a two-slab tap walk.
+
+### Open before building the epilogue core
+1. Allocation table (region, channel offset, pixel stride, Wp, H, W, guards) emitted by the emulator and consumed by the
+   generator; the emulator reads and writes one flat arena through it.
+2. Measure one strided DDR->DDR copy on NPU1 (layer 1's parity-plane split) for time and BD count.
+3. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU -> bf16 -> re-zero; test on a real layer pair chained
+   through the arena with taps, verified against the emulator's golden tensors.
