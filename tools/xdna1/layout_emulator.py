@@ -79,6 +79,24 @@ class FM:
 
 USED = collections.Counter()
 ERR = {}
+SILU_MODE = os.environ.get("SILU", "exact")   # "npu": x * sigma_table[bf16(x/2)] measured on NPU1 (getTanhBf16 path)
+_T = np.load("/sp/silu_sigtable.npy") if SILU_MODE == "npu" else None
+_H = np.load("/sp/silu_sigtable_have.npy") if SILU_MODE == "npu" else None
+
+
+def silu_fn(a):
+    if SILU_MODE != "npu":
+        return a * (0.5 * (1.0 + np.tanh(0.5 * a)))
+    a = np.ascontiguousarray(a, np.float32)
+    cell = (bf16_round(0.5 * a).view(np.uint32) >> 16).astype(np.int64)
+    out = np.where(_H[cell], a * _T[cell], a * (0.5 * (1.0 + np.tanh(0.5 * a))))   # outside the measured range: exact
+    return out.astype(np.float32)
+
+
+def bf16_round(a):
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    u = a.view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000).view(np.float32)
 PLAN = {}      # tensor -> (region_id, c0, Ctot); region_id = name of the tensor that owns the region
 REGIONS = {}   # region_id -> dict(off, N, Ctot, H, W)
 ARENA = None
@@ -118,7 +136,26 @@ def plan_slots(g, shapes):
     return plan
 
 
-def new_fm(H, W, C):
+PADN = os.environ.get("PADN", "0") not in ("", "0")                 # drain N padded to 128 columns (4 shim columns x n=32)
+TILE = os.environ.get("TILEDRAIN", "0") not in ("", "0")           # drain only the real 32-wide tiles (pad-only tiles skipped)
+OVERFLOW = collections.Counter()
+
+
+def width_for(C):
+    if TILE:
+        return -(-C // 32) * 32
+    return -(-C // 128) * 128 if PADN else C
+
+
+def pad_cols(acc, width):
+    if acc.shape[1] == width:
+        return acc
+    out = np.zeros((acc.shape[0], width), np.float32)
+    out[:, :acc.shape[1]] = acc[:, :width]
+    return out
+
+
+def new_fm(H, W, C, width=None):
     """Allocate (or view) the output FM for the tensor named in NEXT[0]."""
     name = NEXT[0]
     fm = FM(H, W, C, buf=np.zeros((1, 1), np.float32))   # shape only; buf replaced below
@@ -133,7 +170,10 @@ def new_fm(H, W, C):
     if slot is not None:
         R, c0 = slot
         reg = REGIONS[R]
-        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])[:, c0:c0 + C]
+        w_ = C if width is None else width
+        if c0 + w_ > reg["Ctot"]:
+            OVERFLOW[name] += 1                      # a padded drain runs past the pixel pitch: corrupts the next pixel's channels
+        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])[:, c0:c0 + min(w_, reg["Ctot"] - c0)]
         TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=R, region_off=reg["off"], c0=c0, pixel_stride=reg["Ctot"], pixels=fm.N, guard_front=fm.G, origin=fm.O))
     else:
         reg = REGIONS[name]
@@ -161,10 +201,11 @@ def conv_s1(fm, w, b, silu, groups):
             acc += fm.buf[q0 + off:q0 + off + M] @ bf16(w[:, :, dy, dx]).T
     acc += b[None, :]
     if silu:
-        acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
-    out = new_fm(fm.H, fm.W, Cout)
-    out.buf[q0:q0 + M] = bf16(acc)
+        acc = silu_fn(acc)
+    out = new_fm(fm.H, fm.W, Cout, width_for(Cout))
+    out.buf[q0:q0 + M] = pad_cols(bf16(acc), out.buf.shape[1])
     out.buf *= out.mask()[:, None]            # NEW: border / garbage / spill re-zeroing
+    out.buf = out.buf[:, :Cout]               # readers see only the real channels; padded writes already hit the arena
     USED[f"conv{kh}x{kw}s1" + ("g" if groups > 1 else "")] += 1
     return out
 
@@ -202,12 +243,14 @@ def conv_s2(fm, w, b, silu):
             acc += src[2 * r + base + dx] @ bf16(w[:, :, dy, dx]).T
     acc += b[None, :]
     if silu:
-        acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
+        acc = silu_fn(acc)
     acc = bf16(acc)
     # per-row re-layout pass (NEW): shared-border rows (Wo data + 1 border) -> std layout (Wo + 2)
-    out = new_fm(Ho, Wo, Cout)
+    out = new_fm(Ho, Wo, Cout, width_for(Cout))
+    accp = pad_cols(acc, out.buf.shape[1])
     for i in range(Ho):
-        out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = acc[i * Wo1:i * Wo1 + Wo]
+        out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = accp[i * Wo1:i * Wo1 + Wo]
+    out.buf = out.buf[:, :Cout]
     USED["conv3x3s2 (parity planes + 2 per-row passes)"] += 1
     return out
 
@@ -388,6 +431,8 @@ def main():
     tab = {"arena_elements": int(REGIONS["_next"]["v"]), "arena_bytes_bf16": int(REGIONS["_next"]["v"]) * 2, "tensors": TABLE[:len(TABLE) // NIMG]}
     json.dump(tab, open("/sp/alloc_table.json", "w"))
     print(f"allocation table: {len(tab['tensors'])} tensors, arena {tab['arena_elements']/1e6:.1f} M elements ({tab['arena_bytes_bf16']/1e6:.1f} MB as bf16); copy fallbacks: {dict(COPIES)}")
+    print(f"padded drains that overflow their slot/region: {len(OVERFLOW)} tensors")
+    for k_, v_ in list(OVERFLOW.items())[:6]: print("   overflow:", k_)
     print("\nmechanisms used per frame:")
     for k, v in sorted(USED.items()): print(f"  {k}: {v // NIMG}")
     errs = sorted(ERR.items(), key=lambda kv: -kv[1])

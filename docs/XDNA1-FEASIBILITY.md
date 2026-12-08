@@ -448,9 +448,35 @@ the four non-host-prepared stride-2 layers (plane builds 1.66 + 0.84 + 0.43 + ..
 4.5 MB), that is roughly **1.4 ms per frame** if run at this rate, ~7% on top of the ~20 ms GEMM floor; inside the main dispatch
 they would be shim tasks between layers (not yet built).
 
+### The NPU's real SiLU (`tools/xdna1/kernels/silu_sweep.py`, `silu_sigtable*.npy`)
+`ml/mm_activation_epilogue` SiLU mode run on NPU1 (tanh from the `getTanhBf16` table) on 87,297 inputs: every bf16 value in
+[-24, 24], f32 values between them and a 20,001-point grid. **Max abs error vs exact SiLU 0.0167 (at x = 5.86), mean 0.0004**;
+|x| < 2 within 2% relative; sigmoid tails (x < -2) up to 0.007 abs but 0.7-0.9 relative (tiny values). The function is
+`x * sigma[bf16(x/2)]` with sigma read from a table: extracting the table from the sweep reproduces the NPU output on
+held-out points to 2.4e-4 max (mean 9e-6; 97% within 1e-4). Emulator with this SiLU (`SILU=npu`, bf16, 8 frames): **13/13
+detections still match**; per-layer median error 3.2e-2 (3.1e-2 with exact SiLU); head output rel err rises to 1.0-1.1e-1 on
+two frames (4.1e-2 / 3.7e-2 with exact SiLU), 3.5e-2 .. 5.5e-2 on the rest. A watch item for box accuracy (measure IoU / score
+deltas rather than counts before relying on it). L1 cost of the tanh table: not measured yet (the 52 KB budget excludes it).
+
+### Narrow-N drains and slot overwrite (`tools/xdna1/pad_cases.py`, emulator `PADN` / `TILEDRAIN`)
+The generator runs N padded to 128 (4 shim columns x n=32), so a producer with C < 128 writing into a channel slot would clobber
+the following channels. Across the 139 convs: **84** have whole pad-only tiles (N a multiple of 32 but not of 128), **35** have a
+partial tile (32 with N=48, 3 with N=18), 20 need no padding; per row block 268 of 592 drain tiles are pure padding. Emulating the
+padded drains through the arena in fp32: detections and all layers unchanged (≤ 9.6e-6) because producers write left to right, so a
+padded write only clobbers slots written afterwards; but 17 tensors' padded drains run past their pixel pitch (corrupting the next
+pixel's first channels on hardware; the emulator clips them). With **tile-granular drains** (skip pad-only tiles, drain partial tiles
+at 32 columns) results are identical and only **4 tensors** (N=48 slots at the end of a region at levels /m/model.6 and /m/model.25)
+overflow the pitch: give those regions 16 channels of pitch slack. A memtile-side narrowing (m x 32 tile -> first 16 columns per
+row) was rejected by aiecc ("to send part of each input object, walk the stream ... an outer dimension stepping whole input
+objects"), so it is not needed and not built. Consequences: the generator needs a per-layer active-tile mask (pad tiles skipped in
+both drains and compute) and an assertion that each slot's right-hand neighbour is produced later (or has slack); the idle columns
+on narrow layers are the real cost (2.17x padded FLOPs earlier), i.e. the narrow-N mapping is back on the list.
+Also noted: splitting each plane/relayout copy across the 4 shim columns should cut the ~1.4 ms of stride-2 copies (not built).
+
 ### Remaining before / with the epilogue core
-1. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU -> bf16 -> re-zero; test on a real layer pair chained through the
-   arena with taps, verified against the emulator's golden tensors for that pair.
-2. Generator reading `alloc_table.json`: per-layer A walks with pixel stride Ctot (20 1x1 convs read slots), 3 SPPF/AvgPool and 2 3x3
-   slot readers special-cased, shim tasks for the stride-2 / resize passes.
-3. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).
+1. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU table -> bf16 -> re-zero -> tile-granular drain; test on a real
+   layer pair chained through the arena (including one slotted producer), verified against the emulator's golden tensors.
+2. Generator reading `alloc_table.json` with an active-tile mask, pitch slack for 4 regions, strided A walks for 20 slot-reading 1x1
+   convs, special cases for 2 slot-reading 3x3 convs and the SPPF/AvgPool readers.
+3. Read `skills/aie-iron-design/references/` in mlir-aie for NPU1 BD / dimension limits before writing walk legality checks.
+4. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).
