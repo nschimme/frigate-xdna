@@ -19,7 +19,7 @@ xb, sdir = sys.argv[1], sys.argv[2]; WIN = float(sys.argv[3]) if len(sys.argv) >
 MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx"); imgs = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))[:8]
 hw = next(os.path.join("/sys/class/hwmon", d) for d in os.listdir("/sys/class/hwmon") if open(os.path.join("/sys/class/hwmon", d, "name")).read().strip() == "amdgpu")
 def watts(kind="power1_input"): return int(open(os.path.join(hw, kind)).read()) / 1e6
-pipe = npu_pipeline.NpuPipeline(MODEL, xb, sdir)
+pipe = npu_pipeline.NpuPipeline.from_model(MODEL, xb, sdir)
 def sess(th):
     so = ort.SessionOptions(); so.log_severity_level = 3; so.intra_op_num_threads = th; so.add_session_config_entry("session.intra_op.allow_spinning", "0")
     return ort.InferenceSession(MODEL, so, providers=["CPUExecutionProvider"])

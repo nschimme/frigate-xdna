@@ -22,29 +22,22 @@ class NpuTimeout(RuntimeError):
 
 
 class NpuPipeline:
-    def __init__(self, model_path, xclbin, stream_dir, wait_timeout_ms=5000, m=128):
-        import onnx
+    """The device-side pipeline of one plan. Build it with from_model (tools, tests) or from_artifact (the worker)."""
+
+    def __init__(self, P, heads, head_onnx_path, xclbin_path, stream_paths, weights_u16, wait_timeout_ms=5000):
         import onnxruntime as ort
         import pyxrt
-        from onnx import shape_inference, utils
-        self.pyxrt, self.timeout_ms = pyxrt, wait_timeout_ms
-        model = shape_inference.infer_shapes(onnx.load(model_path))
-        self.P = P = plan_model.build(model, m)
-        errs = plan_model.check(P)
-        if errs:
-            raise ValueError(f"plan static check failed: {errs[:3]}")
-        self.heads = [e.out_tensor for e in P.layers if e.spec.mode == 0]
-        head_path = os.path.join(tempfile.gettempdir(), f"xdna1_head_{os.getpid()}.onnx")
-        utils.extract_model(model_path, head_path, self.heads, ["output"])
+        self.pyxrt, self.timeout_ms, self.P, self.heads = pyxrt, wait_timeout_ms, P, list(heads)
         so = ort.SessionOptions(); so.log_severity_level = 3; so.intra_op_num_threads = 1
         so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.head = ort.InferenceSession(head_path, so, providers=["CPUExecutionProvider"])
-        os.unlink(head_path)
+        self.head = ort.InferenceSession(head_onnx_path, so, providers=["CPUExecutionProvider"])
         S = pyxrt.xclBOSyncDirection; self.TO, self.FROM = S.XCL_BO_SYNC_BO_TO_DEVICE, S.XCL_BO_SYNC_BO_FROM_DEVICE
         self.dev = pyxrt.device(0)
-        xcl = pyxrt.xclbin(xclbin); self.dev.register_xclbin(xcl)
+        xcl = pyxrt.xclbin(xclbin_path); self.dev.register_xclbin(xcl)
         ctx = pyxrt.hw_context(self.dev, xcl.get_uuid()); self.k = pyxrt.kernel(ctx, xcl.get_kernels()[0].get_name())
-        blob = plan_model.weights_blob(P)
+        blob = np.ascontiguousarray(weights_u16, dtype=np.uint16)
+        if blob.size != P.w_elems:
+            raise ValueError(f"weights hold {blob.size} elements, the plan needs {P.w_elems}")
         self.bA = pyxrt.bo(self.dev, P.a_elems * 2, pyxrt.bo.host_only, self.k.group_id(3)); self.bA.write(bytes(P.a_elems * 2), 0); self.bA.sync(self.TO)
         self.bW = pyxrt.bo(self.dev, blob.size * 2, pyxrt.bo.host_only, self.k.group_id(4)); self.bW.write(blob.tobytes(), 0); self.bW.sync(self.TO)
         self.n = P.act_elems
@@ -53,11 +46,48 @@ class NpuPipeline:
         self.a16[:] = 0; self.bC.sync(self.TO)                     # zeroed once; the plane pads / borders rely on it
         self.hp = hostpass.HostPasses(P, self.a16)
         self.streams = {}
-        for a, b in P.segments:
-            arr = np.fromfile(os.path.join(stream_dir, f"seg{a}_{b}.bin"), dtype=np.uint8)
-            bo = pyxrt.bo(self.dev, arr.nbytes, pyxrt.bo.cacheable, self.k.group_id(1)); bo.write(arr, 0); bo.sync(self.TO); self.streams[(a, b)] = (bo, arr.nbytes)
+        for seg in P.segments:
+            arr = np.fromfile(stream_paths[seg], dtype=np.uint8)
+            bo = pyxrt.bo(self.dev, arr.nbytes, pyxrt.bo.cacheable, self.k.group_id(1)); bo.write(arr, 0); bo.sync(self.TO); self.streams[seg] = (bo, arr.nbytes)
         self.seg_ms = {s: [] for s in P.segments}
         self._ex = None
+
+    @classmethod
+    def from_model(cls, model_path, xclbin, stream_dir, wait_timeout_ms=5000, m=128):
+        import onnx
+        from onnx import shape_inference, utils
+        model = shape_inference.infer_shapes(onnx.load(model_path))
+        P = plan_model.build(model, m)
+        errs = plan_model.check(P)
+        if errs:
+            raise ValueError(f"plan static check failed: {errs[:3]}")
+        heads = [e.out_tensor for e in P.layers if e.spec.mode == 0]
+        head_path = os.path.join(tempfile.gettempdir(), f"xdna1_head_{os.getpid()}.onnx")
+        utils.extract_model(model_path, head_path, heads, ["output"])
+        try:
+            streams = {(a, b): os.path.join(stream_dir, f"seg{a}_{b}.bin") for a, b in P.segments}
+            return cls(P, heads, head_path, xclbin, streams, plan_model.weights_blob(P), wait_timeout_ms)
+        finally:
+            os.unlink(head_path)
+
+    @classmethod
+    def from_artifact(cls, path, wait_timeout_ms=5000):
+        """Load a model.rai of the XDNA1 backend (see plan_io). Members are written to a private 0700 temp dir for the duration of the load only."""
+        import plan_io
+        manifest, mem = plan_io.read(path)
+        P = plan_io.load_runtime_plan(manifest["plan"])
+        with tempfile.TemporaryDirectory(prefix="fxdna-xdna1-") as d:
+            os.chmod(d, 0o700)
+            def put(name):
+                p = os.path.join(d, name)
+                with open(p, "wb") as f: f.write(mem[name])
+                return p
+            streams = {}
+            for a, b in P.segments:
+                if f"seg{a}_{b}.bin" not in mem: raise ValueError(f"artifact lacks the stream for layers {a}:{b}")
+                streams[(a, b)] = put(f"seg{a}_{b}.bin")
+            weights = np.frombuffer(mem["weights.bf16"], dtype="<u2")
+            return cls(P, P.heads, put("head.onnx"), put("model.xclbin"), streams, weights, wait_timeout_ms), manifest
 
     def describe(self):
         P = self.P

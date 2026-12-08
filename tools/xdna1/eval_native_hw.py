@@ -16,7 +16,7 @@ import postproc
 
 xb, sdir = sys.argv[1], sys.argv[2]; N_EQ = int(sys.argv[3]) if len(sys.argv) > 3 else 16; N_EV = int(sys.argv[4]) if len(sys.argv) > 4 else 50
 MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx"); imgs = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))
-pipe = npu_pipeline.NpuPipeline(MODEL, xb, sdir); pipe.attach_exec(onnx.shape_inference.infer_shapes(onnx.load(MODEL)))
+pipe = npu_pipeline.NpuPipeline.from_model(MODEL, xb, sdir); pipe.attach_exec(onnx.shape_inference.infer_shapes(onnx.load(MODEL)))
 print("explicit CPU work:", pipe.describe()["cpu_host_passes"], "|", pipe.describe()["cpu_head_decode"])
 def load(p):
     im = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB); return np.ascontiguousarray((cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None])

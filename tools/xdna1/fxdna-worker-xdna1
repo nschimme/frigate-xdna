@@ -1,0 +1,8 @@
+#!/bin/sh
+# Launcher for the XDNA1 worker: the supervisor starts workers with a minimal environment (PATH, LD_LIBRARY_PATH, XILINX_XRT), so the Python environment is resolved here.
+# D/python.path (optional, one line: absolute path of the interpreter that has numpy, onnxruntime and pyxrt; a path, not a symlink, so a venv keeps its site-packages) wins over the system python3.
+D=$(cd "$(dirname "$0")" && pwd)
+PY=python3; [ -r "$D/python.path" ] && PY=$(head -n1 "$D/python.path")
+SRC=$(cd "$D/../../src" 2>/dev/null && pwd)
+export PYTHONPATH="$D:$SRC${PYTHONPATH:+:$PYTHONPATH}" HOSTPASS_BUILD="${HOSTPASS_BUILD:-/tmp}"
+exec "$PY" "$D/fxdna_worker_xdna1.py" "$@"
