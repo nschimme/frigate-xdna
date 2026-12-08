@@ -72,3 +72,56 @@ class TestSpec(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHostNumerics(unittest.TestCase):
+    def test_bf16_rounds_to_nearest_even(self):
+        import numpy as np
+        self.assertEqual(float(plan.bf16(np.float32(1.0 + 2 ** -8))), 1.0)           # tie to even
+        self.assertEqual(float(plan.bf16(np.float32(1.0 + 3 * 2 ** -9))), 1.0 + 2 ** -7)
+
+    def test_silu_table_is_close_to_exact_silu(self):
+        import numpy as np
+        x = np.linspace(-12, 12, 4001, dtype=np.float32)
+        exact = x / (1 + np.exp(-x.astype(np.float64)))
+        self.assertLess(float(np.max(np.abs(plan.silu_npu(x) - exact))), 0.1)
+
+    def test_silu_saturates_outside_the_measured_table(self):
+        import numpy as np
+        x = np.array([-80.0, -30.0, 30.5, 79.0], np.float32)
+        y = plan.silu_npu(x)
+        self.assertTrue(np.all(np.abs(y[:2]) < 1e-3))                      # large negative -> 0
+        self.assertTrue(np.allclose(y[2:], x[2:], rtol=1e-2))              # large positive -> x
+
+    def test_packed_weights_layout_and_bias_row(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        w = rng.standard_normal((5, 3, 3, 3)).astype(np.float32)
+        b = rng.standard_normal(5).astype(np.float32)
+        K = 9 * 4                                           # cin 3 stored as 4 channels
+        mat = plan.from_bf16_bits(plan.pack_weights("t", w, b, 4, 8)).reshape(K + 32, 8)
+        self.assertEqual(mat.shape, (68, 8))
+        self.assertTrue(np.allclose(mat[(1 * 3 + 2) * 4: (1 * 3 + 2) * 4 + 3, :5], plan.bf16(w[:, :, 1, 2]).T))
+        self.assertTrue(np.all(mat[(1 * 3 + 2) * 4 + 3] == 0))                   # padded input channel -> zero row
+        self.assertTrue(np.all(mat[:, 5:] == 0))                                 # padded output columns -> zero
+        self.assertTrue(np.allclose(mat[K, :5], plan.bf16(b)))
+        self.assertTrue(np.all(mat[K + 1:] == 0))
+
+    def test_golden_layer_matches_a_direct_loop(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        h, cin, cout = 6, 4, 3
+        x = plan.bf16(rng.standard_normal((h, h, cin)).astype(np.float32))
+        w = rng.standard_normal((cout, cin, 3, 3)).astype(np.float32)
+        b = rng.standard_normal(cout).astype(np.float32)
+        got = plan.golden_layer("t", x, w, b, mode=0)
+        wb = plan.bf16(w).astype(np.float64)
+        for (y, xx, o) in ((0, 0, 0), (2, 3, 1), (5, 5, 2)):
+            acc = 0.0
+            for dy in range(3):
+                for dx in range(3):
+                    yy, xc = y + dy - 1, xx + dx - 1
+                    if 0 <= yy < h and 0 <= xc < h:
+                        acc += float(np.dot(x[yy, xc].astype(np.float64), wb[o, :, dy, dx]))
+            acc += float(plan.bf16(b[o]))
+            self.assertAlmostEqual(float(got[y, xx, o]), float(plan.bf16(np.float32(acc))), places=5)

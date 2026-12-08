@@ -112,3 +112,85 @@ class LayerSpec:
 
 def table_str(specs):
     return ",".join(s.to_str() for s in specs)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Host-side numerics shared by the harnesses: bf16 rounding, the NPU's table SiLU, weight packing, golden layer ops.
+# ----------------------------------------------------------------------------------------------------------------------
+import os
+
+import numpy as np
+
+
+def bf16(a):
+    """Round float32 to the bf16 grid (round to nearest even), returned as float32 with the input's shape."""
+    a = np.asarray(a, np.float32)
+    flat = np.ascontiguousarray(a).reshape(-1)
+    u = flat.view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000).view(np.float32).reshape(a.shape)
+
+
+def bf16_bits(a):
+    return (bf16(a).view(np.uint32) >> 16).astype(np.uint16)
+
+
+def from_bf16_bits(u):
+    return (np.asarray(u).astype(np.uint32) << 16).view(np.float32)
+
+
+_SIG = None
+_SIG_HAVE = None
+
+
+def silu_npu(z):
+    """The NPU1 table SiLU measured on hardware: x * sigma[bf16(x/2)] rounded to bf16, where the table was measured (|x| <= ~24); outside it (saturated tails) exact SiLU,
+    which is what the kernel's saturating tanh table gives (verified end to end on real layers whose pre-activations reach -80 and +30)."""
+    global _SIG, _SIG_HAVE
+    if _SIG is None:
+        d = os.path.dirname(os.path.abspath(__file__))
+        _SIG = np.load(os.path.join(d, "silu_sigtable.npy"))
+        _SIG_HAVE = np.load(os.path.join(d, "silu_sigtable_have.npy"))
+    z = np.asarray(z, np.float32)
+    cell = (bf16(0.5 * z).view(np.uint32) >> 16).astype(np.int64)
+    exact = z * (0.5 * (1.0 + np.tanh(0.5 * z.astype(np.float64)))).astype(np.float32)
+    return bf16(np.where(_SIG_HAVE[cell], z * _SIG[cell], exact))
+
+
+def pack_weights(kind, w, b, cin_store, n_pad):
+    """Pack one conv layer for the epilogue core: ONNX weights (Cout, Cin, kh, kw) -> a ((K + 32) x n_pad) bf16 matrix, K = 9 * cin_store ('t', 's') or cin_store ('p');
+    rows are [dy][dx][c] (c < cin_store, zero rows for padded channels), columns >= Cout are zero, row K is the bias, rows K+1..K+31 are zero. Returns uint16 bits, flat."""
+    cout, cin = w.shape[0], w.shape[1]
+    taps = (3 * 3) if kind in ("t", "s") else 1
+    K = taps * cin_store
+    mat = np.zeros((K + 32, n_pad), np.float32)
+    for t in range(taps):
+        dy, dx = divmod(t, 3)
+        wt = w[:, :, dy, dx] if taps == 9 else w[:, :, 0, 0]           # (Cout, Cin)
+        mat[t * cin_store: t * cin_store + cin, :cout] = wt.T
+    mat[K, :cout] = b
+    return bf16_bits(mat).reshape(-1)
+
+
+def golden_layer(kind, x, w, b, mode=1):
+    """Reference for one layer on a (H, H, Cin_store) float32 map of already-bf16 values: bf16 weights/bias, float64 accumulate, + bias, table SiLU (mode 1) or identity (mode 0), bf16 out.
+    kind 't' = 3x3 stride 1 pad 1, 's' = 3x3 stride 2 pad 1, 'p' = 1x1. x may carry zero pad channels beyond the weight's Cin. Returns (Ho, Ho, Cout)."""
+    h, cin_store = x.shape[0], x.shape[2]
+    cout, cin = w.shape[0], w.shape[1]
+    wb = bf16(w).astype(np.float64)
+    xb = x[:, :, :cin].astype(np.float64)
+    if kind == "p":
+        out = xb.reshape(-1, cin) @ wb[:, :, 0, 0].T
+        out = out.reshape(h, h, cout)
+    else:
+        stride = 2 if kind == "s" else 1
+        pad = np.zeros((h + 2, h + 2, cin))
+        pad[1:-1, 1:-1] = xb
+        ho = h // stride
+        out = np.zeros((ho, ho, cout))
+        for dy in range(3):
+            for dx in range(3):
+                patch = pad[dy:dy + stride * ho:stride, dx:dx + stride * ho:stride]
+                out += (patch.reshape(-1, cin) @ wb[:, :, dy, dx].T).reshape(ho, ho, cout)
+    out = out + bf16(b).astype(np.float64)
+    out = out.astype(np.float32)
+    return silu_npu(out) if mode else bf16(out)
