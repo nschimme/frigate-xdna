@@ -153,6 +153,7 @@ def unified(
     layers: CompileTime[str],
     segment: CompileTime[str] = "",
     mask_on: CompileTime[int] = 1,
+    sink_base: CompileTime[int] = 0,
     m: CompileTime[int],
     k: CompileTime[int],
     n: CompileTime[int],
@@ -174,7 +175,7 @@ def unified(
         blk_rows = 4 * m
         M_ = -(-(H_ * Wp_) // blk_rows) * blk_rows
         LY.append(dict(kind=kind, H=H_, Cin=Cin_, N=N_, mode=mode_, inbuf=inbuf, ib=int(f[6]), iP=int(f[7]), ic=int(f[8]),
-                       ob=int(f[9]), oP=int(f[10]), oc=int(f[11]), wo=int(f[12]), Wp=Wp_, O=G_ + Wp_ + 1, hwp=H_ * Wp_, M=M_,
+                       ob=int(f[9]), oP=int(f[10]), oc=int(f[11]), wo=int(f[12]), Nreal=(int(f[13]) if len(f) > 13 else N_), Wp=Wp_, O=G_ + Wp_ + 1, hwp=H_ * Wp_, M=M_,
                        K=(9 * Cin_ if kind == "t" else Cin_)))
     L = len(LY)
     n_aie_rows = 4
@@ -355,10 +356,13 @@ def unified(
             for row, tg in TaskGroup.pipelined(n_blocks, depth=3):
                 for tensor, col, tap in step_transfers(tilings, row, n_aie_cols, a_shims):
                     if tensor == "C":
-                        Nt = R
-                        ctap = _checked(ACT_elems, ly["ob"] + ly["oP"] * (O_ - 1 + row * n_aie_rows * m) + ly["oc"] + col * n,
-                                        (Nt, n_aie_rows * m, n), (n * n_aie_cols, ly["oP"], 1))
-                        C_hs[col].drain(ACT, tap=ctap, wait=True, group=tg)
+                        # n-tile of pass j in this column covers channels [(j * cols + col) * n, +n): passes entirely past Nreal are padding
+                        jr = sum(1 for j in range(R) if (j * n_aie_cols + col) * n < ly["Nreal"])
+                        base_row = ly["ob"] + ly["oP"] * (O_ - 1 + row * n_aie_rows * m) + ly["oc"] + col * n
+                        if jr > 0:
+                            C_hs[col].drain(ACT, tap=_checked(ACT_elems, base_row, (jr, n_aie_rows * m, n), (n * n_aie_cols, ly["oP"], 1)), wait=True, group=tg)
+                        if jr < R:   # pad-only tiles go to a scratch sink so the cores never see backpressure
+                            C_hs[col].drain(ACT, tap=_checked(ACT_elems, sink_base, (R - jr, n_aie_rows * m, n), (n_aie_rows * m * n, n, 1)), wait=True, group=tg)
                     elif tensor == "A":
                         blk = row * n_shim_mem_A + col
                         rows_per = m * n_A_tiles_per_shim
@@ -389,6 +393,7 @@ def _make_argparser():
     p.add_argument("--w-elems", type=int, required=True)
     p.add_argument("--act-elems", type=int, required=True)
     p.add_argument("--mask-on", type=int, default=1)
+    p.add_argument("--sink-base", type=int, default=0)
     p.add_argument("-m", type=int, default=128)
     p.add_argument("-k", type=int, default=32)
     p.add_argument("-n", type=int, default=32)
@@ -400,7 +405,7 @@ def _compile_kwargs(opts):
     di = str_to_dtype("bf16")
     mk = lambda shape: np.ndarray[shape, np.dtype[di]]
     return dict(A=mk((opts.a_elems,)), W=mk((opts.w_elems,)), ACT=mk((opts.act_elems,)), layers=opts.layers, segment=opts.segment,
-                mask_on=opts.mask_on, m=opts.m, k=opts.k, n=opts.n, n_aie_cols=opts.n_aie_cols)
+                mask_on=opts.mask_on, sink_base=opts.sink_base, m=opts.m, k=opts.k, n=opts.n, n_aie_cols=opts.n_aie_cols)
 
 
 def main():

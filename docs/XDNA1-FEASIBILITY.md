@@ -666,14 +666,26 @@ Consequence for residual Adds: the 43 slot readers need no workaround, so the Ad
 out_P : out_c0 : weight_offset`, explicit region descriptors, 1x1 walks with an A repeat for R = N/128 n-passes, 3x3 layers require R = 1 (2 stride-2 layers need splitting); the core is
 `barrier -> RTPs -> tiles` with no layer loop and no table-dependent parameter. Compiled three variants from one full table [3x3 40x40x128->128, 1x1 20x20 128->256 (R = 2)]: segment 0 only, segment 1
 only, both. All three xclbins are **200,431 bytes**; mapping every differing byte to the axlf section table (`topology_main` 88 B, `partition_main` 194,392 B at 0x338, four small metadata
-sections): 66-67 bytes differ, 50-51 in the header / trailing identity fields (unique id, timestamp, uuid) and **16 bytes inside `partition_main` at 0x2fa30..0x2fa3f**, the same
-timestamp-derived pattern as the header id. So a PDI / core-ELF difference does not exist: one xclbin and one hw_context serve any segmenting (hardware correctness of dissimilar segments is part of the layer-by-layer harness below).
+sections): 66-67 bytes differ, 50-51 in the header / trailing identity fields (unique id, timestamp, uuid) and **16 bytes inside `partition_main` at 0x2fa30..0x2fa3f**. CORRECTION on what
+those are: two builds with identical arguments are **byte-identical (0 differing bytes)**, so the build is deterministic and the 16 bytes (and header ids) are *derived from the design inputs*
+(a content hash of the generated design incl. the instruction stream), not clock noise. The rest of the 194 KB partition (PDI, core ELFs) is identical across tables, and hardware showed the
+xclbins interchangeable (an instruction stream built for one xclbin ran correctly on another build's xclbin), but to be safe the executor uses **one xclbin built once** and takes only
+instruction streams from other builds. So there is no per-layer PDI / core-ELF difference visible: one xclbin and one hw_context serve any segmenting (hardware correctness of dissimilar segments is part of the layer-by-layer harness below).
+
+### Narrow N: real width per layer, pad-only tiles drained into a scratch sink (`unified_gen.py` field 13 `Nreal`, `sink_base`, `bench_narrow.py`)
+Every layer drains four 32-wide column tiles (N_pad = 128 x R); the plan gives own regions pitch up32(C) (64 for N=48, 32 for N=18), so a 128-column drain would run into the next pixels (84 layers
+have pad-only tiles, 35 a partial tile). Fix, entirely in the runtime sequence: per layer carry N_real; for each shim column, passes whose n-tile `[(j*cols + col)*n, +n)` starts at or past N_real
+drain into a scratch sink region (so cores never see backpressure and the A broadcast is untouched), the rest drain into the layer's region; partial tiles drain at the full 32 columns into their own
+up32 padding (the zero weight columns and zero bias make the pad channels exactly 0). Hardware (m=128): layer 0 = 3x3 128 -> **48 real channels** into a pitch-64 region (col 0 real, col 1 partial 16 + 16 pad, cols 2-3
+pad-only to the sink), layer 1 = 3x3 reading it as 64 stored channels (zero weight rows for 48..63) -> 128: errors **2.5e-3 / 3.5e-3** (edges 1.3e-3 / 1.8e-3), **0 non-zero values in the pad channels 48..63 or at any
+border/garbage/spill position**, 100 runs 0 mismatches, 20 changing-input runs worst 5.1e-3, warning-free. Timing in the same session: 1005 us for the pair vs 1494 us for the dense pair (layer 1 has K = 576).
+Not yet needed / built: a partial second pass (N = 192 -> 256, R = 2) splitting each column's drain into per-pass taps (the current code already splits real vs pad passes by `jr`), and the stride-2 layers' split.
 
 ### Remaining
-1. Layer-by-layer bring-up harness on real layers (replaces the bespoke tests): emulator layout = hardware layout (BLK = 512, slot widths rounded up to 32 or ordered, Add slots with the 4-D walk,
-   stride-2 parity planes and re-layouts as host copies, per-region pitch), emit `alloc_table.json`, one instruction stream per layer; before each layer read the device's input regions, compute the
-   layer's reference with the emulator op on those inputs, compare the output region and its zero borders; this exercises rn > 1, slots, 48-channel layers, stride-2, pools, concat drains where they
-   occur and localizes the first failure. Then merge into ~11 segments, time the frame, and generate those instruction streams with `unified_gen.py`.
-2. Native input conversion timed with a small C program (largest unmeasured CPU item); native executor: dispatches, host copies, head decode.
-3. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; a runnable sidecar around it (frigate-xdna manager provides the Frigate-facing protocol,
-   cache and tests; the XDNA1 worker and compile backend remain to build). `a_shims = 2` and the in-dispatch copy fifo are shelved.
+1. One `plan.py` (geometry formulas currently live separately in the emulator at BLK = 256, `unified_gen`, and each bench): emits the per-segment layer table, `alloc_table.json` (slot widths rounded up to 32), the packed W blob (bias tile, duplicated Add rows, zero rows for pad / pitch channels, dense grouped
+   convs) and per-layer golden ops (bf16, table SiLU); the harness never re-derives a formula.
+2. Op placement: `s` kind for stride-2 from parity planes (one fill per dy from O'/E/O' with strides (P, 32, 2P, 1)); mask rule as RTPs (c_lo, c_hi, hwp) instead of "c = 0 / c = Wp-1" (the stride-2 output has a shared border; rerun the pair with (1, W) to confirm no regression);
+   host passes at segment boundaries (plane splits fused with the preceding 2x2 AvgPool, shared-border -> std re-layout, nearest resize, the three 5x5 max-pools at 10x10x128); layer 0 with Cin = 4 parity planes (one 32-element chunk per dy, zero weight rows, K = 96, guards zero).
+3. Layer-by-layer harness, inject mode (host writes emulator golden into every region the layer reads, runs one layer, compares; localizes the first failure) then chain mode; start at the stride-1 80x80 block after layer 1 (t, p, slots, Add, narrow N), then `s`, then layer 0.
+4. Native input conversion timed with a small C program; native executor (dispatches, host copies, head decode); merge into ~11 segments and time the frame.
+5. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; a runnable sidecar (frigate-xdna provides protocol, cache and tests; the XDNA1 worker and compile backend remain). `a_shims = 2` and the in-dispatch copy fifo are shelved.
