@@ -4,7 +4,7 @@ H = int(sys.argv[3]); C = int(sys.argv[4]); M = int(sys.argv[5]); NRUN = int(sys
 PM = int(sys.argv[7]); C0 = int(sys.argv[8])
 L = 2; Wp = H + 2; G = Wp + 2; O = G + Wp + 1
 PIX = G + (H + 2) * Wp + 3 * Wp + M + 8; REG = PIX * C; K = 9 * C
-T = np.load("/work/silu/silu_sigtable.npy")
+T = np.load(__import__("os").path.join(__import__("os").path.dirname(__file__), "silu_sigtable.npy"))
 tobf = lambda a: ((lambda u: (u + 0x7FFF + ((u >> 16) & 1)) >> 16)(np.ascontiguousarray(a, np.float32).view(np.uint32))).astype(np.uint16)
 frombf = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
 bfr = lambda a: frombf(tobf(a))

@@ -3,7 +3,7 @@ xb, ib = sys.argv[1], sys.argv[2]; NRUN = int(sys.argv[3]) if len(sys.argv) > 3 
 H, C = 40, 128; Ho = H // 2; Wp_in = H + 2; Wo1 = Ho + 1
 PLANE_PIX = 1200
 Go = Wo1 + 2; Oo = Go + Wo1; M = 512; PIXo = Oo + M + Wo1 + 8
-T = np.load("/work/silu/silu_sigtable.npy")
+T = np.load(__import__("os").path.join(__import__("os").path.dirname(__file__), "silu_sigtable.npy"))
 tobf = lambda a: ((lambda u: (u + 0x7FFF + ((u >> 16) & 1)) >> 16)(np.ascontiguousarray(a, np.float32).view(np.uint32))).astype(np.uint16)
 frombf = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
 bfr = lambda a: frombf(tobf(a))

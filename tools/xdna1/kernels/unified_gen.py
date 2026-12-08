@@ -38,7 +38,8 @@ The script has three modes:
 
 import argparse
 import sys
-sys.path.insert(0, "/work/chain")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # tools/xdna1 (plan.py)
 from plan import geo as plan_geo  # single source of truth for the map geometry
 from pathlib import Path
 from typing import NamedTuple
@@ -144,7 +145,7 @@ def _rebase(tap, total_elems, base):
     return _checked(total_elems, tap.offset + base, tap.sizes, tap.strides, getattr(tap, "_padding", None))
 
 
-EPI_SRC = Path("/work/epi/mm_bias_silu_bf16.cc")
+EPI_SRC = Path(__file__).resolve().parent / "aie" / "mm_bias_silu_bf16.cc"
 
 
 @iron.jit

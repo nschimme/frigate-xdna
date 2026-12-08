@@ -694,10 +694,23 @@ Not yet needed / built: a partial second pass (N = 192 -> 256, R = 2) splitting 
   checks every tap of every level stays inside the allocated map (levels 10..160, both layouts, m = 64 and 128) and that valid rows never include a border column. Still to move into plan.py: region allocation, slot widths,
   the packed W blob, the emulator's per-layer golden ops, and `alloc_table.json` emission.
 
+### Reproducibility: build and bench from the fork tree
+The generators and benches no longer depend on scratch-container paths: `unified_gen.py` imports `plan.py` and finds the epilogue source (`kernels/aie/mm_bias_silu_bf16.cc`) relative to its own file; the benches load
+`silu_sigtable.npy` (and the sweep data `silu_npu_sweep.npz`, 0.7 MB) from `tools/xdna1/`. Verified by mounting the fork into the dev container and rebuilding two earlier designs from it: the **instruction streams are
+byte-identical to the scratch builds** and `bench_s.py` run from the fork passes; the xclbins differ only in the identity-derived bytes (55 header bytes + a 16-byte block in `partition_main`, shifted a little because the build
+path strings differ), as established above.
+
+### Shared-border layout for stride-1 layers (`bench_st.py`)
+One dispatch: stride-2 `s` layer (host-built parity planes, 40x40x128 -> 20x20x128, shared-border output) feeding a **stride-1 3x3 `t` layer on the shared-border layout** (Wp = W + 1, rows start at data (0,0), mask bounds (0, W-1)):
+layer errors **1.4e-3** (edges 1.4e-3) and **2.0e-3** (edges 9.8e-4) against the CPU reference, **0 non-zero values at any border / garbage / spill position of either map**, 60 runs 0 mismatches, 20 changing-input runs
+worst 4.3e-3, 547 us for both layers, warning-free, `xrt-smi` healthy. This exercises the two shr-specific cases: column 0's left neighbour is the previous row's border pixel (zeroed by the mask) and row 0's top neighbour is the
+never-written top border row. **Decision: every level after a stride-2 stays in the shared-border layout; the four shr -> std re-layout passes disappear** (host passes left: 4 plane splits fused with their AvgPool, 2 resizes, the SPPF
+max-pools; concat inputs at a level are all in one layout). `plan.py` now also owns the parity-plane geometry (`plane_pix`, `max_plane_pixel`) with bounds tests (tests/unit/test_xdna1_plan.py, 9 tests).
+
 ### Remaining
-1. Finish `plan.py`: region / slot allocation (slot widths rounded up to 32), packed W blob (bias tile, duplicated Add rows, zero rows for pad and pitch channels, dense grouped convs), per-layer golden ops with the table SiLU, `alloc_table.json`;
-   make the emulator use BLK = 512 and import the same geometry.
-2. Host passes at segment boundaries (plane splits fused with the preceding 2x2 AvgPool, shared-border -> std re-layout, nearest resize, the three 5x5 max-pools at 10x10x128); layer 0 with Cin = 4 parity planes (one 32-element chunk per dy, zero weight rows, K = 96, zero guards).
-3. Layer-by-layer harness, inject mode (host writes emulator golden into every region the layer reads, runs one layer, compares) then chain mode; start at the stride-1 80x80 block after layer 1 (t, p, slots, Add, narrow N), then `s` with real planes, then layer 0.
-4. Native input conversion timed with a small C program; native executor (dispatches, host copies, head decode); merge into ~11 segments and time the frame.
+1. Finish `plan.py`: region / slot allocation per level layout (slot widths rounded up to 32, Concat and Add slots, the sink), the packed W blob (bias tile, duplicated Add rows, zero rows for pad and pitch channels, dense grouped convs),
+   per-layer golden ops with the table SiLU, host passes as functions (plane split fused with AvgPool, resize, SPPF), `alloc_table.json`; unit tests for plane bounds and `c0 + Cin <= P` on every 4-D read; point the emulator at it with BLK = 512 and check fp32.
+2. Layer 0 with Cin = 4 parity planes (one 32-element chunk per dy, zero weight rows, K = 96, zero guards).
+3. Inject-mode harness from the stride-1 80x80 block onward (t, p, slots, Add, narrow N), then `s` with real planes, then layer 0, then chain mode; the next hardware evidence should come from real layers through the harness, not new pairs.
+4. Native input conversion timed with a small C program; native executor (dispatches, host copies, head decode); merge into ~9-11 segments and time the frame (interleave A/B in one session; report median and minimum: this host's run-to-run noise is ~10-15%, one narrow run read 1993 us against 1005 us on a rerun).
 5. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; a runnable sidecar (frigate-xdna provides protocol, cache and tests; the XDNA1 worker and compile backend remain). `a_shims = 2` and the in-dispatch copy fifo are shelved.

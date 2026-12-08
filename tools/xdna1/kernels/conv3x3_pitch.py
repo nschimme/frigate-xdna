@@ -141,7 +141,7 @@ def _rebase(tap, total_elems, base):
     return _checked(total_elems, tap.offset + base, tap.sizes, tap.strides, getattr(tap, "_padding", None))
 
 
-EPI_SRC = Path("/work/epi/mm_bias_silu_bf16.cc")
+EPI_SRC = Path(__file__).resolve().parent / "aie" / "mm_bias_silu_bf16.cc"
 
 
 @iron.jit

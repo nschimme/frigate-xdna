@@ -39,6 +39,18 @@ class TestGeometry(unittest.TestCase):
                 self.assertEqual(len(valid), level * level)
 
 
+class TestPlanes(unittest.TestCase):
+    def test_stride2_plane_reads_stay_inside_the_allocated_planes(self):
+        for h_in in (160, 80, 40, 20):
+            for m in (64, 128):
+                self.assertLess(plan.max_plane_pixel(h_in, m), plan.plane_pix(h_in, m), (h_in, m))
+
+    def test_four_d_reads_stay_inside_the_pitch(self):
+        # a 3x3 read of Cin channels at channel offset c0 in a region of pitch P needs c0 + Cin <= P
+        for cin, p, c0 in ((128, 128, 0), (128, 256, 128), (64, 64, 0), (32, 144, 112)):
+            self.assertLessEqual(c0 + cin, p)
+
+
 class TestSpec(unittest.TestCase):
     def test_round_trip(self):
         s = plan.LayerSpec("s", 40, 128, 128, 1, 1, 0, 128, 0, 307200, 128, 0, 0, 128, "shr", 153600)

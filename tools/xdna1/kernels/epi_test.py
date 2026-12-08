@@ -7,7 +7,7 @@ from aie.iron import ObjectFifo, Program, Runtime, Worker, In, Out, CompileTime
 from aie.iron.kernels._common import _make_extern, _kernel_source, _runtime_lib_include
 from ml_dtypes import bfloat16
 
-SRC = Path("/work/epi/mm_bias_silu_bf16.cc")
+SRC = Path(__file__).resolve().parent / "aie" / "mm_bias_silu_bf16.cc"
 
 
 @iron.jit
@@ -42,7 +42,7 @@ def bf(a):
 if __name__ == "__main__":
     rows = int(sys.argv[1])
     iron.ensure_current_device()
-    d = np.load("/work/silu/silu_npu.npz")
+    d = np.load(Path(__file__).resolve().parent.parent / "silu_npu_sweep.npz")
     rng = np.random.default_rng(0)
     pick = rng.choice(d["x"].size, rows * 32, replace=False)
     acc = d["x"][pick].astype(np.float32)             # inputs whose NPU SiLU is known from the example sweep
@@ -65,7 +65,7 @@ if __name__ == "__main__":
         bt[(c // 4) * 32 + (c % 4)] = bias[c]
     p = np.arange(rows * 32); col = ((p // 16) % 8) * 4 + (p % 4)
     x2 = (acc + bf(bias)[col]).astype(np.float32)
-    T = np.load("/work/silu/silu_sigtable.npy")
+    T = np.load(Path(__file__).resolve().parent.parent / "silu_sigtable.npy")
     cell = (bf(0.5 * x2).view(np.uint32) >> 16).astype(np.int64)
     ref2 = bf(x2 * T[cell])
     o2 = iron.zeros(rows * 32, dtype=bfloat16, device="npu")

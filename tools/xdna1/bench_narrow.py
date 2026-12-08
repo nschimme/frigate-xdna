@@ -2,7 +2,7 @@ import sys, time, numpy as np, pyxrt
 xb, ib = sys.argv[1], sys.argv[2]; NRUN = int(sys.argv[3]) if len(sys.argv) > 3 else 100
 H = 40; C = 128; NR = 48; CP = 64; M = 2048; L = 2
 Wp = H + 2; G = Wp + 2; O = G + Wp + 1; PIX = G + (H + 2) * Wp + 3 * Wp + M + 8
-T = np.load("/work/silu/silu_sigtable.npy")
+T = np.load(__import__("os").path.join(__import__("os").path.dirname(__file__), "silu_sigtable.npy"))
 tobf = lambda a: ((lambda u: (u + 0x7FFF + ((u >> 16) & 1)) >> 16)(np.ascontiguousarray(a, np.float32).view(np.uint32))).astype(np.uint16)
 frombf = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
 bfr = lambda a: frombf(tobf(a))

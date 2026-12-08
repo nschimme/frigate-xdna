@@ -46,6 +46,17 @@ def max_tap_pixel(level, lay, m, kind="t"):
     return q0 - g["Wp"] - 1, q0 + M - 1 + g["Wp"] + 1
 
 
+def plane_pix(h_in, m):
+    """Pixels of each parity plane (E and O') feeding a stride-2 layer with an h_in x h_in std input: plane row pitch Wp_in = h_in + 2, and the A walk
+    reads pixel 2r + dx (dy = 0, 1) or 2r + Wp_in + dx (dy = 2) for r up to M_pad - 1, dx up to 2."""
+    return 2 * m_pad(h_in // 2, "shr", m) + (h_in + 2) + 16
+
+
+def max_plane_pixel(h_in, m):
+    """Highest plane pixel a stride-2 layer's A walk can read."""
+    return 2 * (m_pad(h_in // 2, "shr", m) - 1) + (h_in + 2) + 2
+
+
 @dataclass
 class LayerSpec:
     """One row of the generator's layer table: 'kind:H:Cin:N:mode:in_buf:in_base:in_P:in_c0:out_base:out_P:out_c0:w_off[:Nreal[:lay[:ib2]]]'.

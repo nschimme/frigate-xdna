@@ -6,7 +6,7 @@ COPY = [int(v) for v in os.environ['COPY'].split(',')] if os.environ.get('COPY')
 MODES = [int(v) for v in sys.argv[7].split(',')] if len(sys.argv) > 7 else None
 L = len(Ns); Ks = [K] + Ns[:-1]
 MODES = MODES or [1] * L
-T = np.load("/work/silu/silu_sigtable.npy")
+T = np.load(__import__("os").path.join(__import__("os").path.dirname(__file__), "silu_sigtable.npy"))
 dev = pyxrt.device(0); x = pyxrt.xclbin(xb); dev.register_xclbin(x)
 ctx = pyxrt.hw_context(dev, x.get_uuid()); k = pyxrt.kernel(ctx, x.get_kernels()[0].get_name())
 ins = np.fromfile(ib, dtype=np.uint8); S = pyxrt.xclBOSyncDirection
