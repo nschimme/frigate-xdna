@@ -62,7 +62,7 @@ def say(phase, **kw):
     print(json.dumps(dict(phase=phase, t=round(time.time(), 1), **kw)), flush=True)
 
 
-def build_stream(args, seg, workdir):
+def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
     a, b = seg
     d = os.path.join(workdir, f"seg{a}_{b}")
     os.makedirs(d, exist_ok=True)
@@ -83,7 +83,7 @@ def build_stream(args, seg, workdir):
         "--sink-base",
         str(args["sink"]),
         "-m",
-        "128",
+        str(m),
         "--segment",
         f"{a}:{b}",
         f"--xclbin-path={xb}",
@@ -107,10 +107,11 @@ def build_stream(args, seg, workdir):
 def main(src, workdir, out, jobs=4):
     os.makedirs(workdir, exist_ok=True)
     t0 = time.time()
+    m = plan_model.DEFAULT_TILE_M
     model = shape_inference.infer_shapes(onnx.load(src))
     say("PLANNING")
     try:
-        P = plan_model.build(model, 128)
+        P = plan_model.build(model, m)
         errs = plan_model.check(P)
     except plan_model.PlanError as e:
         raise SystemExit(f"{UNSUPPORTED_MARKER} {e}") from e
@@ -125,7 +126,9 @@ def main(src, workdir, out, jobs=4):
     say("PLANNED", layers=len(P.layers), segments=len(P.segments))
     streams, xclbins = {}, {}
     with cf.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as ex:
-        for seg, xb, ib in ex.map(lambda s: build_stream(args, s, workdir), P.segments):
+        for seg, xb, ib in ex.map(
+            lambda s: build_stream(args, s, workdir, m), P.segments
+        ):
             streams[seg], xclbins[seg] = ib, xb
             say("STREAM", segment=list(seg))
     first = xclbins[P.segments[0]]
@@ -149,7 +152,7 @@ def main(src, workdir, out, jobs=4):
     for (a, b), ib in streams.items():
         os.replace(ib, os.path.join(sdir, f"seg{a}_{b}.bin"))
     say("PACKING")
-    mf = make_artifact.build_artifact(src, first, sdir, out)
+    mf = make_artifact.build_artifact(src, first, sdir, out, m=m)
     say(
         "DONE",
         wall_s=round(time.time() - t0, 1),

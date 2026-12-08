@@ -572,7 +572,9 @@ class TestPlanModelSynthetic(unittest.TestCase):
         )
         head = self.P.layers[3].spec
         self.assertEqual(head.Cin, 96)  # stored width of the concat: 32 + 2 x 32
-        self.assertEqual(head.N, 128)
+        self.assertEqual(head.N, 32)
+        self.assertEqual(self.P.layers[0].spec.N, 64)
+        self.assertEqual(self.P.layers[2].spec.N, 32)
 
     def test_consumer_weights_duplicate_the_add_rows(self):
         head = self.P.layers[3]
@@ -593,14 +595,14 @@ class TestPlanModelSynthetic(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_ONNX, "onnx not installed")
 class TestPlanModelMultiSize(unittest.TestCase):
-    def _verify_fp32(self, model, m=128):
+    def _verify_fp32(self, model, m=None):
         import hostpass
         import make_artifact
         import plan
         import plan_exec
         import plan_model
 
-        P = plan_model.build(model, m)
+        P = plan_model.build(model, m or plan_model.DEFAULT_TILE_M)
         self.assertEqual(plan_model.check(P), [])
         dfl = make_artifact.detect_dfl_head(model, P, P.head_tensors)
         self.assertIsNotNone(dfl)
@@ -703,7 +705,7 @@ class TestPlanModelReal(unittest.TestCase):
         import plan_model
 
         P = plan_model.build(
-            shape_inference.infer_shapes(onnx.load(os.environ["MODEL"])), 128
+            shape_inference.infer_shapes(onnx.load(os.environ["MODEL"]))
         )
         self.assertEqual(plan_model.check(P), [])
         self.assertEqual(P.copies, [])

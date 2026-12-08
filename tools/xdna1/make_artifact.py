@@ -180,7 +180,7 @@ def detect_dfl_head(model, P, heads):
         return None
 
 
-def build_artifact(model_path, xclbin, stream_dir, out, m=128):
+def build_artifact(model_path, xclbin, stream_dir, out, m=plan_model.DEFAULT_TILE_M):
     with open(model_path, "rb") as f:
         model_bytes = f.read()
     model = shape_inference.infer_shapes(onnx.load_from_string(model_bytes))

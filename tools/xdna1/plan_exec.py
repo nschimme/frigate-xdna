@@ -1,6 +1,6 @@
 """CPU executor of a plan: runs the whole model in numpy on one flat arena.
 
-Reads and writes through the plan's own address walks (`plan.a_walks` / `plan.c_walks`),
+Reads and writes through `plan.a_walks` / `plan.b_walk` / `plan.c_walk_col`,
 packed weights (stored -> logical maps, duplicated Add rows, R-splits), epilogue
 (bias + table SiLU + bf16 + border mask), host passes (parity planes with fused 2x2
 AvgPool, max-pool, nearest resize) and layer 0. fp32 mode isolates addressing bugs.
@@ -156,67 +156,79 @@ class Exec:
     def layer(self, layer_obj):
         sp, m = layer_obj.spec, self.m
         L = plan.layer_geo(sp, m)
-        M = L["M"]
-        rows_per = m
-        A = np.zeros((M, sp.K), np.float32)
-        for blk in range(M // rows_per):
-            parts = []
-            for off, sizes, strides in plan.a_walks(sp, m, blk, rows_per):
-                v = strided(
-                    self.arena[off:],
-                    shape=sizes,
-                    strides=tuple(x * 4 for x in strides),
-                )
-                if sp.kind == "p":
-                    src_v = v[0] if len(sizes) == 4 else v
-                    parts.append(
-                        np.array(src_v).transpose(1, 0, 2).reshape(rows_per, -1)
-                    )
-                else:
-                    parts.append(
-                        np.array(v).transpose(2, 0, 1, 3).reshape(rows_per, -1)
-                    )
-            A[blk * rows_per : (blk + 1) * rows_per] = (
-                np.concatenate(parts, axis=1) if sp.kind != "p" else parts[0]
-            )
+        rows_per = 4 * m
         Wm = plan.pack_weights(
             sp.kind, layer_obj.w, layer_obj.b, sp.Cin, sp.N, as_float=True
         )
         Wm = Wm if self.fp32 else plan.bf16(Wm)
-        acc = (
-            A.astype(np.float64) @ Wm[: sp.K].astype(np.float64)
-            + Wm[sp.K].astype(np.float64)[None, :]
-        ).astype(np.float32)
-        out = self.silu(acc) if sp.mode else acc
-        out = self.rnd(out)
-        r = np.arange(M)
-        c = r % L["Wp"]
-        out[~((c >= L["clo"]) & (c <= L["chi"]) & (r < L["hwp"]))] = 0
-        Rn = sp.N // 128
-        for row in range(M // (4 * m)):
-            for col in range(4):
-                for off, sizes, strides, is_sink in plan.c_walks(
-                    sp, m, row, col, self.P.sink, 32, 4
-                ):
-                    j0 = 0 if not is_sink else (Rn - sizes[0])
-                    r0, r1 = row * 4 * m, (row + 1) * 4 * m
-                    tiles = np.stack(
-                        [
-                            out[
-                                r0:r1,
-                                ((j0 + j) * 4 + col) * 32 : (
-                                    ((j0 + j) * 4 + col) * 32 + 32
-                                ),
-                            ]
-                            for j in range(sizes[0])
-                        ]
-                    )
-                    dst = strided(
+        Wm_flat = Wm.reshape(-1)
+        g, n_groups, sched = plan.col_schedule(sp, m, 32, 4)
+        for col, (gr, lc, rn_col, my_m_blks) in enumerate(sched):
+            if my_m_blks == 0:
+                continue
+            b_off, b_sizes, b_strides = plan.b_walk(sp, lc, g, rn_col, 32, 32)
+            bv = strided(
+                Wm_flat[b_off - sp.w_off :],
+                shape=b_sizes,
+                strides=tuple(x * 4 for x in b_strides),
+            )
+            bv = np.array(bv)
+            if bv.ndim == 3:
+                bv = bv[None]  # (rn_col, k_tiles, 32, 32)
+            # Reassemble per-column B tiles into (sp.K + 32, rn_col * 32)
+            B_col = (
+                bv.transpose(1, 2, 0, 3)
+                .reshape(sp.K + 32, rn_col * 32)
+            )
+            W_col = B_col[: sp.K].astype(np.float64)
+            bias_col = B_col[sp.K].astype(np.float64)
+            for mb_idx in range(my_m_blks):
+                mb = gr + mb_idx * n_groups
+                parts = []
+                for off, sizes, strides in plan.a_walks(sp, m, mb, rows_per, rn_col):
+                    v = strided(
                         self.arena[off:],
                         shape=sizes,
                         strides=tuple(x * 4 for x in strides),
                     )
-                    dst[...] = tiles
+                    if sp.kind == "p":
+                        src_v = v[0] if len(sizes) == 4 else v
+                        parts.append(
+                            np.array(src_v).transpose(1, 0, 2).reshape(rows_per, -1)
+                        )
+                    else:
+                        parts.append(
+                            np.array(v).transpose(2, 0, 1, 3).reshape(rows_per, -1)
+                        )
+                A_blk = (
+                    np.concatenate(parts, axis=1) if sp.kind != "p" else parts[0]
+                )
+                acc = (
+                    A_blk.astype(np.float64) @ W_col + bias_col[None, :]
+                ).astype(np.float32)
+                out = self.silu(acc) if sp.mode else acc
+                out = self.rnd(out)
+                r0 = mb * rows_per
+                r = np.arange(r0, r0 + rows_per)
+                c = r % L["Wp"]
+                out[~((c >= L["clo"]) & (c <= L["chi"]) & (r < L["hwp"]))] = 0
+                c_off, c_sizes, c_strides = plan.c_walk_col(
+                    sp, m, mb, lc, g, rn_col, 32
+                )
+                dst = strided(
+                    self.arena[c_off:],
+                    shape=c_sizes,
+                    strides=tuple(x * 4 for x in c_strides),
+                )
+                if rn_col == 1:
+                    dst[...] = out
+                else:
+                    dst[...] = np.stack(
+                        [
+                            out[:, j * 32 : (j + 1) * 32]
+                            for j in range(rn_col)
+                        ]
+                    )
 
     def layer0(self, img_hwc):
         d = self.P.layer0

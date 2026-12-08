@@ -20,14 +20,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan  # noqa: E402
 
 LAY = "shr"
+DEFAULT_TILE_M = 64
 
 
 def up32(c):
     return -(-c // 32) * 32
-
-
-def up128(c):
-    return -(-c // 128) * 128
 
 
 @dataclass
@@ -357,7 +354,7 @@ def _has_dup_channels(slot):
     return False
 
 
-def build(model, m=128):
+def build(model, m=DEFAULT_TILE_M):
     g, init, shapes, silu, skip = _graph(model)
     head_nodes, head_boundary, reachable = _split_head(g, init)
     nodes = [
@@ -690,7 +687,7 @@ def build(model, m=128):
                 else [(o, min(Cout, o + 128)) for o in range(0, Cout, 128)]
             )
             for e, (o0, o1) in enumerate(ents):
-                N = up128(o1 - o0) if kind == "p" else 128
+                N = up32(o1 - o0)
                 spec = plan.LayerSpec(
                     kind, lvl, len(li), N, mode, 1,
                     in_base, in_P, in_c0,
@@ -724,8 +721,8 @@ def build(model, m=128):
             )
     P.layers, P.steps, P.planes = layers, steps, planes
     P.sink = base
-    P.sink_size = 4 * m * 32 * 2
-    P.act_elems = base + P.sink_size
+    P.sink_size = 0
+    P.act_elems = base
     P.w_elems = w_off
     P.a_elems = 4096
     P.m = m
@@ -751,7 +748,7 @@ def check(P):
     errs = []
     m = P.m
     for i, layer in enumerate(P.layers):
-        for e in plan.check_layer(layer.spec, m, P.a_elems, P.act_elems, P.sink):
+        for e in plan.check_layer(layer.spec, m, P.a_elems, P.w_elems, P.act_elems):
             errs.append(f"layer {i} ({layer.node}): {e}")
         if layer.spec.out_c0 + up32(layer.spec.Nreal) > layer.spec.out_P:
             errs.append(f"layer {i}: drained span exceeds pitch")
@@ -809,7 +806,7 @@ if __name__ == "__main__":
     import onnx
     from onnx import shape_inference
 
-    P = build(shape_inference.infer_shapes(onnx.load(sys.argv[1])), 128)
+    P = build(shape_inference.infer_shapes(onnx.load(sys.argv[1])), DEFAULT_TILE_M)
     errs = check(P)
     assert not errs, errs[:5]
     a = generator_args(P)

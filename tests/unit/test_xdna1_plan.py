@@ -161,3 +161,54 @@ class TestHostNumerics(unittest.TestCase):
             self.assertAlmostEqual(
                 float(got[y, xx, o]), float(plan.bf16(np.float32(acc))), places=5
             )
+
+    def test_col_schedule_and_walks(self):
+        # N=32 -> g=1, n_groups=4: all 4 columns run separate M-blocks.
+        sp32 = plan.LayerSpec("t", 40, 32, 32, 1, 1, 0, 64, 0, 0, 64, 0, 0, 24, "shr")
+        g, ng, cols = plan.col_schedule(sp32, m=64)
+        self.assertEqual((g, ng), (1, 4))
+        self.assertEqual([c[0] for c in cols], [0, 1, 2, 3])  # distinct gr
+        self.assertEqual([c[1] for c in cols], [0, 0, 0, 0])  # all lc=0
+        self.assertEqual([c[2] for c in cols], [1, 1, 1, 1])  # rn_col=1
+        self.assertTrue(all(c[3] >= 1 for c in cols))
+
+        # N=64 -> g=2, n_groups=2.
+        sp64 = plan.LayerSpec("t", 40, 32, 64, 1, 1, 0, 64, 0, 0, 64, 0, 0, 48, "shr")
+        g, ng, cols = plan.col_schedule(sp64, m=64)
+        self.assertEqual((g, ng), (2, 2))
+        self.assertEqual([(c[0], c[1]) for c in cols], [(0, 0), (0, 1), (1, 0), (1, 1)])
+
+        # N=96 -> g=3, n_groups=1: col 3 idle.
+        sp96 = plan.LayerSpec("t", 40, 32, 96, 1, 1, 0, 96, 0, 0, 96, 0, 0, 80, "shr")
+        g, ng, cols = plan.col_schedule(sp96, m=64)
+        self.assertEqual((g, ng), (3, 1))
+        self.assertEqual(cols[3], (0, 0, 0, 0))
+
+        # N=192 1x1 -> g=4, n_groups=1, rn_col=(2, 2, 1, 1).
+        sp192 = plan.LayerSpec(
+            "p", 20, 64, 192, 1, 1, 0, 64, 0, 0, 192, 0, 100, 180, "shr"
+        )
+        g, ng, cols = plan.col_schedule(sp192, m=64)
+        self.assertEqual((g, ng), (4, 1))
+        self.assertEqual([c[2] for c in cols], [2, 2, 1, 1])
+        self.assertEqual(
+            plan.b_walk(sp192, 0, g, 2),
+            (100, (2, 3, 32, 32), (128, 32 * 192, 192, 1)),
+        )
+        self.assertEqual(
+            plan.b_walk(sp192, 2, g, 1),
+            (164, (3, 32, 32), (32 * 192, 192, 1)),
+        )
+        aw = plan.a_walks(sp192, 64, 0, 256, rn_col=2)
+        self.assertEqual(aw[0][1], (2, 2, 256, 32))
+        cw = plan.c_walk_col(sp192, 64, 0, 0, g, 2)
+        self.assertEqual(cw[1], (2, 256, 32))
+        self.assertEqual(cw[2], (128, 192, 1))
+
+    def test_check_layer_valid_and_rejects_bad_bounds(self):
+        sp = plan.LayerSpec("t", 10, 32, 64, 1, 1, 0, 64, 0, 1000, 64, 0, 0, 48, "shr")
+        w_elems = (sp.K + 32) * sp.N
+        act_elems = 1000 + plan.pix_count(10, "shr", 64) * 64
+        self.assertEqual(plan.check_layer(sp, 64, 0, w_elems, act_elems), [])
+        self.assertTrue(plan.check_layer(sp, 64, 0, w_elems - 1, act_elems))
+        self.assertTrue(plan.check_layer(sp, 64, 0, w_elems, 1000 + 100))

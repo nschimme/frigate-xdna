@@ -1,15 +1,16 @@
 # AMD XDNA1 NPU (experimental)
 
-Status: **experimental, run from source.** One model is verified end to end on one
-host (YOLOv9-S 320, Ryzen 9 7940HS): cold prepare ~10 s, ~41 ms per request,
-~24 requests/s, ~7-8 core-ms of CPU per request. There is **no published image
-yet** and it has **not been run with stock Frigate**, only with a client that
-speaks Frigate's ZMQ wire contract. Numbers, method and caveats:
+Status: **experimental, run from source.** Two models are verified end to end on one
+host (Ryzen 9 7940HS): YOLOv9-S 320 (cold prepare ~10 s, ~37 ms per request,
+~26 requests/s, ~4.6-4.9 core-ms CPU/req) and YOLOv9-T 320 (cold prepare ~9 s,
+~25.5 ms per request, ~38 requests/s, ~4.1 core-ms CPU/req). There is **no
+published image yet** and it has **not been run with stock Frigate**, only with a
+client that speaks Frigate's ZMQ wire contract. Numbers, method and caveats:
 [YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md); every engineering decision and
 measurement: [XDNA1-FEASIBILITY.md](XDNA1-FEASIBILITY.md).
 
-XDNA1 is about 4.6x slower per request than XDNA2. Its case is a free NPU that
-takes detection off the CPU and GPU at moderate rates, not speed. Frigate
+XDNA1 is about 4.1x slower on S-320 than XDNA2. Its case is a free NPU that
+takes detection off the CPU and GPU at moderate rates, not peak speed. Frigate
 already supports Radeon GPUs natively; this work is about the NPU only.
 
 Target hardware: XDNA1 / `RyzenAI-npu1` (Phoenix and Hawk Point, PCI `1022:1502`), for
@@ -31,26 +32,27 @@ example Ryzen 7 7840HS, 7940HS and 8845HS. Only the 7940HS is tested.
 
 ## What it can run
 
-- **Verified:** `yolov9-s-v22-best_320.onnx` from
-  [dbro/frigate-detector-edgetpu-yolo9](https://github.com/dbro/frigate-detector-edgetpu-yolo9)
+- **Verified on hardware:** `yolov9-s-v22-best_320.onnx` and `yolov9-t-v22-best_320.onnx`
+  from [dbro/frigate-detector-edgetpu-yolo9](https://github.com/dbro/frigate-detector-edgetpu-yolo9)
   (18 classes, `[1,3,320,320]` float32 in, `[1,22,2100]` out).
-- **Everything else is untested.** The planner is written for this model's operator
-  set (Conv, SiLU as Sigmoid+Mul, Add, Concat, Slice, Split, AvgPool, MaxPool,
-  Resize) with fixed 320x320 input, and it checks the graph strictly: an operator
-  or attribute it cannot plan (another operator, dilation, other strides or
-  kernels, a different input size, a detect head whose layer names differ) makes
-  `prepare` end as `UNSUPPORTED_CONTRACT` (exit code 5) with the reason in the
-  daemon log, before anything is built; it is never planned around. YOLOv9
-  T/M/C/E, 640 input and Frigate+ models have not been tried.
+- **Planner / CPU coverage vs untested on hardware:** The planner supports NCHW float32
+  square inputs `[1,3,H,H]` (`64 <= H <= 1024`, `H % 32 == 0`), arbitrary class counts,
+  structural YOLOv9 DFL detect-head splitting (no fixed layer-name prefix), and
+  Conv, SiLU (`Sigmoid+Mul`), Add, Sum, Concat, Slice/Split (including unaligned
+  32-aligned channel views), AvgPool (`planes_avg` or standalone), MaxPool (`3x3`/`5x5`),
+  and nearest-neighbour Resize (`x2`/`x4`/`x8`). Graphs covering M/C/E operators and
+  `640x640` are verified in the planner and CPU executor (`plan_exec.Exec`) + `hostpass.c`
+  on synthetic graphs only, **not yet run on NPU hardware**. Graphs outside this set make
+  `prepare` end as `UNSUPPORTED_CONTRACT` (exit code 5) before anything is built.
 - bf16 weights and activations with fp32 accumulation and a table SiLU
-  (int8 post-training quantization lost the detections on this model). Accuracy
-  against ONNX Runtime fp32 on 50 frames: 46/46 reference detections matched.
-- **Work that stays on the CPU, by design.** The image-to-plane split, the
-  parity-plane splits between NPU segments, three max-pools and two resizes
-  (native C, `tools/xdna1/hostpass.c`), the DFL / box-decode head (ONNX Runtime,
-  one thread) and NMS. The worker reports this list in its LOAD status
-  (`explicit_cpu_work`); `fxdna status` does not show it yet. No NPU layer falls
-  back to the CPU.
+  (int8 post-training quantization lost the detections on S-320). Accuracy against ONNX
+  Runtime fp32 on 50 frames: 46/46 reference detections matched on S-320, 28/28 matched
+  on T-320.
+- **Work that stays on the CPU, by design.** The image-to-plane split (with fused NaN/Inf
+  check), parity-plane splits between NPU segments, max-pools and resizes (native C,
+  `tools/xdna1/hostpass.c`), threshold-before-decode DFL head + NMS (`hp_decode_dfl_heads`
+  when the standard 3-scale DFL contract is present, or 1-thread ORT fallback). No NPU
+  layer falls back to the CPU.
 
 ## 1. Check the host
 
@@ -200,7 +202,7 @@ images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a pers
 ## Behaviour to know
 
 - **Idle wake-up:** the NPU autosuspends after 5 s idle; the first request after
-  that takes ~170-190 ms instead of ~41 ms (Frigate's zmq timeout defaults to 200 ms).
+  that takes ~150-185 ms instead of 25-37 ms (Frigate's zmq timeout defaults to 200 ms).
   Keeping it awake is the operator's trade (idle power vs first-frame latency), for
   example `echo on` into the NPU's `power/control` on the host.
 - **One NPU context at a time:** switching models retires the worker first. There is

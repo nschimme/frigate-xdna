@@ -1,11 +1,11 @@
-# YOLOv9-S 320 on XDNA1 (Phoenix, Ryzen 9 7940HS, 2026-12-08)
+# YOLOv9 320 on XDNA1 (Phoenix, Ryzen 9 7940HS, 2026-12-08)
 
-Scope: **one model** (dbro's fine-tuned YOLOv9-S, 320, 18 classes) on **one XDNA1
-host**, through the XDNA1 backend (`xdna1-bf16-v1`, FXDNA_BACKEND=xdna1). No
-other YOLOv9 variant, no 640, no stock Frigate, no 24 h soak. This is the
-XDNA1 counterpart of [YOLOV9-320-SCALING.md](YOLOV9-320-SCALING.md) and uses
-its protocol so the numbers can be read side by side; where it differs, the
-difference is listed.
+Scope: **two models** (dbro's fine-tuned YOLOv9-S and YOLOv9-T, 320, 18 classes) on
+**one XDNA1 host**, through the XDNA1 backend (`xdna1-bf16-v1`, `FXDNA_BACKEND=xdna1`).
+YOLOv9 M/C/E and 640x640 support is verified in the planner + CPU executor on synthetic
+graphs only; no stock Frigate, no 24 h soak. This is the XDNA1 counterpart of
+[YOLOV9-320-SCALING.md](YOLOV9-320-SCALING.md) and uses its protocol so the numbers
+can be read side by side; where it differs, the difference is listed.
 
 Method: fresh data directory (cold compile) → `fxdna serve` → `prepare --wait`
 (inspect, plan, 8 NPU instruction-stream builds, pack) → `activate --wait` →
@@ -41,20 +41,34 @@ Runtime R-002 (inside the dev container; nothing installed on the host)
   recipe:      xdna1-bf16-v1 (bf16 weights/activations, fp32 accumulation)
 ```
 
-## Model
+## Models
 
-`yolov9-s-v22-best_320.onnx`, SHA-256
-`50a97658a7522187260f4f9f8ab71b0db2eecea23f6111127492b62b524b3bd7`, 20.8 MB,
-input `images [1,3,320,320]` float32, output `[1,22,2100]` (4 box + 18 classes),
-497 nodes (140 Conv, SiLU as Sigmoid+Mul, Add, Concat, Slice, Split, AvgPool,
-MaxPool, Resize). From
-[dbro/frigate-detector-edgetpu-yolo9](https://github.com/dbro/frigate-detector-edgetpu-yolo9).
+- `yolov9-s-v22-best_320.onnx`, SHA-256
+  `50a97658a7522187260f4f9f8ab71b0db2eecea23f6111127492b62b524b3bd7`, 20.8 MB,
+  input `images [1,3,320,320]` float32, output `[1,22,2100]` (4 box + 18 classes),
+  497 nodes (140 Conv, SiLU as Sigmoid+Mul, Add, Concat, Slice, Split, AvgPool,
+  MaxPool, Resize).
+- `yolov9-t-v22-best_320.onnx`, SHA-256
+  `31bb840430708cf0a9497fde6b1799e42923858fa4e969a94bf00d88c47d2366`, 5.6 MB,
+  input `images [1,3,320,320]` float32, output `[1,22,2100]`, 497 nodes (140 Conv).
+
+Both from [dbro/frigate-detector-edgetpu-yolo9](https://github.com/dbro/frigate-detector-edgetpu-yolo9).
 
 ## Results
 
-Five complete cold-compile + benchmark runs (the first used a frame with no
-detectable object, so it has no person check; run 5 is on the final commit, in a
-fresh container image, a fresh venv and an empty work directory):
+### Current (after host DFL/IPC + AIE2 epilogue + `4x1` `m=64` optimizations)
+
+| Model | Cold prepare | Peak RSS (compile tree) | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | Sidecar CPU (core-ms/req) | Person top | Errors |
+|---|---|---|---|---|---|---|---|---|
+| YOLOv9-S 320 (run 1) | 9.6 s | 2040 MiB (28 procs) | 15.7 | 36.89 / 39.39 / 42.45 | 26.6 | 4.6 | 0.914 | none |
+| YOLOv9-S 320 (run 2) | 10.0 s | 1869 MiB (27 procs) | 15.7 | 37.25 / 40.46 / 42.93 | 26.2 | 4.9 | 0.914 | none |
+| YOLOv9-T 320 | 8.9 s | 2183 MiB (45 procs) | 6.4 | 25.54 / 27.78 / 29.49 | 38.0 | 4.1 | 0.554 | none |
+
+### Baseline (before cleanup/optimization commits: `m=128`, ORT head decode, `N=128`-padded 3x3)
+
+Five complete cold-compile + benchmark runs on YOLOv9-S 320 (the first used a frame with
+no detectable object, so it has no person check; run 5 was in a fresh container image, a
+fresh venv and an empty work directory):
 
 | Run | Cold prepare | Peak RSS (compile tree) | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | Sidecar CPU (core-ms/req) | Person top | Errors |
 |---|---|---|---|---|---|---|---|---|
@@ -64,57 +78,51 @@ fresh container image, a fresh venv and an empty work directory):
 | 4 | 9.5 s | 1413 MiB | 25.0 | 40.62 / 42.79 / 44.36 | 24.3 | 7.3 | 0.914 | none |
 | 5 | 10.5 s | 1968 MiB (50 processes) | 25.0 | 41.27 / 44.11 / 48.12 | 23.9 | 7.8 | 0.914 | none |
 
-* **Latency 40.6-42.0 ms p50, 23.5-24.3 req/s sustained over the five runs.** For comparison,
-  YOLOv9-S 320 on Strix Halo (XDNA2) is 8.98 ms p50 / 110.3 req/s: the XDNA1
-  path is about 4.6x slower per request. The two paths differ in hardware and
-  in software (this backend is hand-written bf16 kernels on 16 compute tiles,
-  4 columns x 4 rows; the XDNA2 path uses AMD's compiler stack), so the
-  comparison is not decomposed further here.
-* Of the ~41 ms per request, ~34 ms is NPU execution (8 dispatches, 141
-  layers), ~4.6 ms is host work inside the pipeline (parity-plane splits,
-  max-pool, resize, head decode, NMS) and ~3 ms is ZMQ and the manager /
-  worker process hops.
-* **Cold prepare ~10 s** (the XDNA2 reports above: 7-16 minutes), peak summed RSS of
-  the compile process tree 1.4-2.0 GiB (sum of per-process RSS, an upper bound; the
-  first compile in a fresh venv spawned more helper processes than the warm-cache
-  runs).
-  The compile runs on the CPU only and never opens the NPU.
-* "Person top" is the highest score of class 0 on the crop
-  `000000002685.jpg` (COCO val); ONNX Runtime fp32 gives 0.913 on the same
-  frame.
-* RSS and prepare time were not recorded for run 1 (that driver only
-  printed the benchmark).
-* The maximum single request was 165-185 ms in every run: it is always the
-  first request after an idle window (below).
+* **YOLOv9-S 320 improved from 40.6-42.0 ms p50 (23.5-24.3 req/s, 7.3-8.2 core-ms CPU) to
+  36.9-37.3 ms p50 (26.2-26.6 req/s, 4.6-4.9 core-ms CPU)** while shrinking `.rai` size
+  from 25.0 MB to 15.7 MB. An A/B comparison on `4x1` independent columns confirmed `m=64`
+  (p50 36.89-37.25 ms, segment medians sum 33.25 ms) outperforms `m=128` (p50 42.80 ms,
+  segment medians sum 39.45 ms) by ~5.9 ms due to better column utilization on smaller
+  spatial stages.
+* **YOLOv9-T 320 measures 25.54 ms p50 (38.0 req/s, 4.1 core-ms CPU)**, `6.4 MB` `.rai`,
+  `8.9 s` cold prepare, segment medians sum `22.52 ms`.
+* On YOLOv9-S 320, XDNA1 is about 4.1x slower per request than Strix Halo XDNA2 (8.98 ms
+  p50 / 110.3 req/s). The two paths differ in hardware and in software (this backend is
+  hand-written bf16 kernels on 16 compute tiles, 4 columns x 4 rows; the XDNA2 path uses
+  AMD's compiler stack), so the comparison is not decomposed further here.
+* **Cold prepare ~9-10 s** (the XDNA2 reports: 7-16 minutes), peak summed RSS of the
+  compile process tree 1.9-2.2 GiB. Compile runs on the CPU only and never opens the NPU.
+* "Person top" on S-320 is the highest score of class 0 on COCO val crop
+  `000000002685.jpg` (ONNX Runtime fp32 gives 0.913 on S-320).
+* The maximum single request was ~157-184 ms in every run: always the first request after
+  the idle window (autosuspend).
 
 ### Accuracy against ONNX Runtime fp32
 
-Same model, 50 held-out frames, the native hardware path (not the sidecar):
-**46/46 reference detections (score >= 0.6) matched, IoU mean 0.997 / min
-0.989, |score delta| mean 0.003 / max 0.011.** Weights and activations are bf16
-with fp32 accumulation and a table-based SiLU; int8 post-training quantization
-was tried first and lost the detections on this SiLU model. Through the full
-ZMQ path, 52/52 reference detections (score >= 0.6) were matched over two
-connections, with no wrongly-zero reply (every all-zero reply was a frame where
-ONNX Runtime also finds nothing above the manager's 0.25 threshold) and the
-daemon's own counters at accepted 50 / success 50 / zero 0 / rejected 0 /
-timeout 0.
+On 50 held-out frames via `tools/xdna1/eval_native_hw.py`:
+* **YOLOv9-S 320:** **46/46 reference detections (score >= 0.6) matched, IoU mean 0.997 /
+  min 0.989 / p10 0.995, |score delta| mean 0.003 / max 0.011.** Native host path vs
+  numpy executor: 16/16 frames bit-identical; native C `hp_decode_dfl_heads` vs
+  `decode_yolo_raw`: 16/16 match. Over two ZMQ connections (`e2e_sidecar.sh`): 40/40 and
+  12/12 matched; counters accepted 50 / success 50 / zero 0 / rejected 0 / timeout 0.
+* **YOLOv9-T 320:** **28/28 reference detections matched, IoU mean 0.996 / min 0.986 / p10
+  0.994, |score delta| mean 0.005 / max 0.017.** Native host vs numpy: 16/16 bit-identical;
+  native DFL decode vs `decode_yolo_raw`: 16/16 match. Over ZMQ (`e2e_sidecar.sh`): 19/19
+  and 7/7 matched; counters accepted 50 / success 50 / zero 0 / rejected 0 / timeout 0.
 
 ### CPU and power
 
-* **CPU:** the whole sidecar (manager + worker, user+system) uses **7.3-8.2
-  core-ms per request**. ONNX Runtime on the same CPU, same model, same
-  accounting: 45.9 core-ms (1 thread, 46 ms) and 62.6 core-ms (4 threads,
-  20 ms). Driver kernel threads add < 1 core-ms (noise range -3 to +3).
-* **Power:** the only sensor readable without root is the whole-APU socket
-  power (amdgpu hwmon `PPT`), on a host with 2-4 cores of unrelated load, so
-  only differences between interleaved windows mean anything. Flat out,
-  interleaved four times: idle 22.8 W; NPU pipeline +3.9 W (157 mJ/frame at
-  25 fps); ONNX Runtime 1 thread +11.5 W (546 mJ/frame at 21 fps); 4 threads
-  +20.5 W (414 mJ/frame at 49 fps). Through the sidecar the same measure read
-  +2.0 to +5.4 W over idle in three runs (noise range about +-2 W). Paced at
-  10 req/s the sensor gave contradictory results and those rows are not
-  quoted. The Radeon 780M running the same model was **not** measured.
+* **CPU:** with native C DFL decode (`hp_decode_dfl_heads`), zero-copy IPC receive and
+  fused input validation, sidecar CPU is **4.6-4.9 core-ms/req** on S-320 and
+  **4.1 core-ms/req** on T-320 (down from 7.3-8.2 core-ms/req on S-320). ONNX Runtime
+  fp32 on S-320 on the same CPU: 45.9 core-ms (1 thread, 46 ms) and 62.6 core-ms
+  (4 threads, 20 ms).
+* **Power:** the only sensor readable without root is whole-APU socket power
+  (amdgpu hwmon `PPT`) on a noisy host (+-2 W). Interleaved 4x baseline windows gave
+  +3.9 W over idle (22.8 W idle -> 26.7 W) on S-320 against +11.5 W (1T ORT) and
+  +20.5 W (4T ORT); the latest sidecar benchmark runs read +0.6 to +3.0 W over idle on
+  S-320 and +1.8 W on T-320 (all within the +-2 W host noise band). The Radeon 780M
+  running the same model was **not** measured.
 
 ### First request after an idle gap
 
@@ -138,17 +146,16 @@ unused; every request gets the 25 s operation deadline).
 
 ## What is and is not verified
 
-* Verified: this one model, cold compile through `prepare`, activation, the
-  stock-Frigate **wire contract** (model_request / model_data / inference
-  frames) with a stand-in client, readiness (`health --ready` exit 0), clean
-  retire/respawn, refusals (wrong shape, NaN tensor, wrong generation, wrong
-  class count), late-reply handling, and 4 x 320 benchmark requests through the
-  sidecar without drift (the pipeline alone showed none over 900 frames).
-* Not verified: stock Frigate itself, other YOLOv9 sizes (T/M/C/E) or 640
-  input (the planner is written for this model's operator set and fixed
-  geometry; a graph it cannot plan fails `prepare` before anything is built),
-  Frigate+ models, a long soak, multiple Frigate instances, power against the
-  GPU.
+* Verified on XDNA1 hardware: YOLOv9-S 320 and YOLOv9-T 320, cold compile through
+  `prepare`, activation, stock-Frigate ZMQ wire contract with a stand-in client, readiness
+  (`health --ready` exit 0), unsupported-model refusal (`e2e_unsupported.sh`), clean
+  retire/respawn, refusals, late-reply handling, and N=300 benchmark runs.
+* Verified on CPU / synthetic graphs only (not yet run on XDNA1 hardware): planner +
+  `plan_exec.Exec` + native `hostpass.c` coverage for YOLOv9 M/C/E (`ADown`, `CBFuse`,
+  `Resize x2/x4/x8`, `Sum`, `MaxPool 3x3 s2 p1`, unaligned `Slice`/`Split` coalescing,
+  multi-consumer `copy` fallback), `640x640` input, and arbitrary class counts.
+* Not verified: stock Frigate itself, real XDNA1 hardware runs for M/C/E or 640, Frigate+
+  models, a long soak, multiple Frigate instances, power against the GPU.
 * One NPU hardware context exists at a time on XDNA1, so a model switch
   retires the old worker before the new one starts (an explicit swap, never a
   hot swap).

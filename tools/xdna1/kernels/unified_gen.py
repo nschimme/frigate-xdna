@@ -34,13 +34,11 @@ dispatch waits for that dispatch's values instead of reusing these.
 import argparse
 import sys
 from pathlib import Path
-from typing import NamedTuple
 
 import aie.iron as iron
 import aie.iron.kernels as kernels
 import numpy as np
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
-from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import (
     Buffer,
     CompileTime,
@@ -59,80 +57,21 @@ from aie.iron.device import from_name
 from aie.utils.hostruntime.argparse import add_compile_args
 from aie.utils.hostruntime.cli import run_design_cli
 
-# tools/xdna1 (plan.py)
+# tools/xdna1 (plan.py, plan_model.py)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import plan as plan_mod  # noqa: E402
+import plan_model as plan_model_mod  # noqa: E402
 
 
-class Tilings(NamedTuple):
-    """The A, B and C tilings the runtime sequence fills and drains."""
+def _as_tap(total_elems, offset, sizes, strides):
+    from aie.helpers.taplib import TensorAccessPattern
 
-    A: TensorAccessPattern
-    B: TensorAccessPattern
-    C: TensorAccessPattern
-
-
-def tile_matrices(
-    M, K, N, m, k, n, n_aie_cols, b_col_maj, c_col_maj, a_shims=None
-) -> Tilings:
-    """Tile A, B and C for the runtime sequence."""
-    n_aie_rows = 4
-    a_shims = a_shims or min(4, n_aie_cols)
-    n_A_tiles_per_shim = n_aie_rows // a_shims
-
-    A_tiles = (
-        TensorAccessPattern.full((M, K))
-        .tile((m * n_A_tiles_per_shim, k))
-        .repeat(N // n // n_aie_cols)
-        .permute((1, 0, 2, 3, 4))
-    )
-    if b_col_maj:
-        B_tiles = TensorAccessPattern.full((N, K)).tile((n, k))
-    else:
-        B_tiles = TensorAccessPattern.full((K, N)).tile((k, n)).permute((1, 0, 2, 3))
-    if c_col_maj:
-        C_tiles = (
-            TensorAccessPattern.full((N, M))
-            .tile((n, m))
-            .split(1, n_aie_rows)
-            .permute((1, 0, 2, 3, 4))
-        )
-    else:
-        C_tiles = TensorAccessPattern.full((M, N)).tile((m * n_aie_rows, n))
-    return Tilings(A_tiles, B_tiles, C_tiles)
-
-
-def step_transfers(tilings: Tilings, row, n_aie_cols: int, a_shims=None) -> list:
-    """Return the shim transfers of row block ``row``."""
-    n_shim_mem_A = a_shims or min(4, n_aie_cols)
-    transfers = []
-    for col in range(n_aie_cols):
-        transfers.append(("C", col, tilings.C[row, col::n_aie_cols]))
-        if col < n_shim_mem_A:
-            transfers.append(("A", col, tilings.A[row * n_shim_mem_A + col]))
-        transfers.append(("B", col, tilings.B[col::n_aie_cols]))
-    return transfers
-
-
-def _checked(total_elems, offset, sizes, strides, padding=None):
-    lo = offset + sum(min(0, (sz - 1) * st) for sz, st in zip(sizes, strides))
-    hi = offset + sum(max(0, (sz - 1) * st) for sz, st in zip(sizes, strides))
+    lo, hi = plan_mod.walk_bounds(offset, sizes, strides)
     assert (
         lo >= 0 and hi < total_elems
     ), f"tap leaves buffer: [{lo}, {hi}] vs {total_elems}"
     return TensorAccessPattern._raw(
-        (total_elems,), offset, tuple(sizes), tuple(strides), padding
-    )
-
-
-def _rebase(tap, total_elems, base):
-    """Same walk shifted by ``base`` elements into a flat buffer of ``total_elems``."""
-    return _checked(
-        total_elems,
-        tap.offset + base,
-        tap.sizes,
-        tap.strides,
-        getattr(tap, "_padding", None),
+        (total_elems,), offset, tuple(sizes), tuple(strides), None
     )
 
 
@@ -159,18 +98,15 @@ def unified(
 ):
     """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p').
 
-    Every address walk comes from plan.a_walks / plan.c_walks, the same functions the
-    static checks run, so what is checked is what is emitted. Nothing about the table
-    reaches the core program.
+    Every address walk comes from plan.a_walks / plan.b_walk / plan.c_walk_col,
+    the same functions the static checks run, so what is checked is what is emitted.
+    Nothing about the table reaches the core program.
     """
     assert k == 32 and n == 32, "the walks in plan.py assume 32-wide k and n tiles"
     SP = [plan_mod.LayerSpec.from_str(spec) for spec in layers.split(",")]
     L = len(SP)
     n_aie_rows = 4
-    n_aie_cores = n_aie_rows * n_aie_cols
     fifo_depth = 2
-    n_shim_mem_A = a_shims
-    n_A_tiles_per_shim = n_aie_rows // a_shims
     dtype_in = np_ndarray_type_get_dtype(A)
     dtype_out = np_ndarray_type_get_dtype(ACT)
     A_elems0 = int(np.prod(np_ndarray_type_get_shape(A)))
@@ -215,47 +151,39 @@ def unified(
     dev = iron.get_current_device()
     assert dev is not None
     for sp in SP:
-        assert sp.Cin % k == 0 and sp.N % (n * n_aie_cols) == 0, sp
+        assert sp.Cin % k == 0 and sp.N % n == 0, sp
         if sp.kind in ("t", "s"):
-            assert sp.N // (n * n_aie_cols) == 1, (
-                "3x3 layers need a single n-pass (split wider layers into N=128)"
+            assert sp.N // n <= n_aie_cols, (
+                "3x3 layers need at most one n-pass per column (split at N=128)"
             )
-        errs = plan_mod.check_layer(
-            sp, m, A_elems0, ACT_elems, sink_base, n_aie_cols, a_shims
-        )
+        errs = plan_mod.check_layer(sp, m, A_elems0, W_elems, ACT_elems, n_aie_cols)
         assert not errs, (sp.to_str(), errs[:3])
 
-    A_l2_ty = np.ndarray[(m * k * n_A_tiles_per_shim,), np.dtype[dtype_in]]
+    A_l2_ty = np.ndarray[(m * k * n_aie_rows,), np.dtype[dtype_in]]
     B_l2_ty = np.ndarray[(k * n,), np.dtype[dtype_in]]
     C_l2_ty = np.ndarray[(m * n * n_aie_rows,), np.dtype[dtype_out]]
     A_l1_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
     B_l1_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
     C_l1_ty = np.ndarray[(m, n), np.dtype[dtype_out]]
-    rtp_ty = np.ndarray[(9,), np.dtype[np.int32]]
+    rtp_ty = np.ndarray[(11,), np.dtype[np.int32]]
 
-    # Shim -> memtile -> core fifos: A per row, B per column, C per [row][col].
+    # 4x1 per-column independent FIFOs: A[col]->split(rows), B[col], join(rows)->C[col].
     A_l3l2_fifos: list[ObjectFifo] = []
-    A_l2l1_fifos: list[ObjectFifo] = []
+    A_l2l1_fifos: list[list[ObjectFifo]] = [[] for _ in range(n_aie_rows)]
     B_l3l2_fifos: list[ObjectFifo] = []
     B_l2l1_fifos: list[ObjectFifo] = []
     C_l1l2_fifos: list[list[ObjectFifo]] = [[] for _ in range(n_aie_rows)]
     C_l2l3_fifos: list[ObjectFifo] = []
 
-    for i in range(n_shim_mem_A):
-        a_l3l2 = ObjectFifo(A_l2_ty, name=f"A_L3L2_{i}", depth=fifo_depth)
-        A_l3l2_fifos.append(a_l3l2)
-        start_row = i * n_A_tiles_per_shim
-        stop_row = start_row + n_A_tiles_per_shim
-        A_l2l1_fifos.extend(
-            a_l3l2.cons().split(
-                [m * k * j for j in range(stop_row - start_row)],
-                obj_types=[A_l1_ty] * (stop_row - start_row),
-                names=[f"A_L2L1_{row}" for row in range(start_row, stop_row)],
-                to_stream=[dims.A] * (stop_row - start_row),
-            )
-        )
-
     for col in range(n_aie_cols):
+        a_l3l2 = ObjectFifo(A_l2_ty, name=f"A_L3L2_{col}", depth=fifo_depth)
+        A_l3l2_fifos.append(a_l3l2)
+        a_tmp_fifos = a_l3l2.cons().split(
+            [m * k * i for i in range(n_aie_rows)],
+            obj_types=[A_l1_ty] * n_aie_rows,
+            names=[f"A_L2L1_{col}_{row}" for row in range(n_aie_rows)],
+            to_stream=[dims.A] * n_aie_rows,
+        )
         b_l3l2 = ObjectFifo(B_l2_ty, name=f"B_L3L2_{col}", depth=fifo_depth)
         B_l3l2_fifos.append(b_l3l2)
         B_l2l1_fifos.append(
@@ -274,6 +202,7 @@ def unified(
             depths=[fifo_depth] * n_aie_rows,
         )
         for j in range(n_aie_rows):
+            A_l2l1_fifos[j].append(a_tmp_fifos[j])
             C_l1l2_fifos[j].append(c_tmp_fifos[j])
 
     rtps = [
@@ -298,22 +227,24 @@ def unified(
         for _ in range(n_aie_rows)
     ]
 
-    def make_core(core_row):
-        def core_fn(in_a, in_b, out_c, zero, matmul, epi, acc, rtp, barrier):
-            # One layer per barrier arm; the worker body repeats forever, so the core
-            # code does not depend on how many layers a dispatch covers.
-            barrier.wait_for_value(1)
-            k_iters = rtp[0]
-            n_tiles = rtp[1]
-            mode = rtp[2]
-            rn = rtp[3]
-            wp = rtp[4]
-            hwp = rtp[5]
-            mk = rtp[6]
-            clo = rtp[7]
-            chi = rtp[8]
-            barrier.release_with_value(1)
-            for t in range_(n_tiles):
+    def core_fn(in_a, in_b, out_c, zero, matmul, epi, acc, rtp, barrier):
+        # One layer per barrier arm; the worker body repeats forever, so the core
+        # code does not depend on how many layers a dispatch covers.
+        barrier.wait_for_value(1)
+        k_iters = rtp[0]
+        my_m_blks = rtp[1]
+        rn_col = rtp[2]
+        mode = rtp[3]
+        r_start = rtp[4]
+        r_step = rtp[5]
+        wp = rtp[6]
+        hwp = rtp[7]
+        mk = rtp[8]
+        clo = rtp[9]
+        chi = rtp[10]
+        barrier.release_with_value(1)
+        for mb_idx in range_(my_m_blks):
+            for _ in range_(rn_col):
                 zero(acc)
                 for _ in range_(k_iters):
                     elem_in_a = in_a.acquire(1)
@@ -324,21 +255,19 @@ def unified(
                 bias_tile = in_b.acquire(1)
                 elem_out = out_c.acquire(1)
                 epi(
-                    acc, bias_tile, elem_out, m, mode, t,
-                    core_row, rn, wp, hwp, mk, clo, chi,
+                    acc, bias_tile, elem_out, m, mode, mb_idx,
+                    r_start, r_step, wp, hwp, mk, clo, chi,
                 )
                 in_b.release(1)
                 out_c.release(1)
-
-        return core_fn
 
     workers = Worker.grid(
         n_aie_rows,
         n_aie_cols,
         lambda row, col: Worker(
-            make_core(row),
+            core_fn,
             [
-                A_l2l1_fifos[row].cons(),
+                A_l2l1_fifos[row][col].cons(),
                 B_l2l1_fifos[col].cons(),
                 C_l1l2_fifos[row][col].prod(),
                 zero_kernel,
@@ -363,61 +292,57 @@ def unified(
         for layer_idx in range(seg0, seg1):
             sp = SP[layer_idx]
             Lg = plan_mod.layer_geo(sp, m)
-            M_ = Lg["M"]
-            R = sp.N // (n * n_aie_cols)
+            g, n_groups, sched = plan_mod.col_schedule(sp, m, n, n_aie_cols)
             for row in range(n_aie_rows):
                 for col in range(n_aie_cols):
+                    gr, _lc, rn_col, my_m_blks = sched[col]
                     rtps[row][col][0] = sp.K // k
-                    rtps[row][col][1] = (M_ // m) * (sp.N // n) // n_aie_cores
-                    rtps[row][col][2] = sp.mode
-                    rtps[row][col][3] = R
-                    rtps[row][col][4] = Lg["Wp"]
-                    rtps[row][col][5] = Lg["hwp"]
-                    rtps[row][col][6] = mask_on
-                    rtps[row][col][7] = Lg["clo"]
-                    rtps[row][col][8] = Lg["chi"]
+                    rtps[row][col][1] = my_m_blks
+                    rtps[row][col][2] = rn_col
+                    rtps[row][col][3] = sp.mode
+                    rtps[row][col][4] = (gr * n_aie_rows + row) * m
+                    rtps[row][col][5] = n_groups * n_aie_rows * m
+                    rtps[row][col][6] = Lg["Wp"]
+                    rtps[row][col][7] = Lg["hwp"]
+                    rtps[row][col][8] = mask_on
+                    rtps[row][col][9] = Lg["clo"]
+                    rtps[row][col][10] = Lg["chi"]
                     barriers[row][col].set(1)
-            tA = tile_matrices(
-                M_, sp.K, sp.N, m, k, n, n_aie_cols, False, False, a_shims
-            )
-            tB = tile_matrices(
-                M_, sp.K + 32, sp.N, m, k, n, n_aie_cols, False, False, a_shims
-            )
-            tilings = Tilings(tA.A, tB.B, tA.C)
-            n_blocks = M_ // m // n_aie_rows
+            n_steps = max((c[3] for c in sched), default=0)
             src, src_n = (A, A_elems0) if sp.in_buf == 0 else (ACT, ACT_elems)
-            for row, tg in TaskGroup.pipelined(n_blocks, depth=3):
-                for tensor, col, tap in step_transfers(
-                    tilings, row, n_aie_cols, a_shims
-                ):
-                    if tensor == "C":
-                        for off, sizes, strides, _sink in plan_mod.c_walks(
-                            sp, m, row, col, sink_base, n, n_aie_cols
-                        ):
-                            C_hs[col].drain(
-                                ACT,
-                                tap=_checked(ACT_elems, off, sizes, strides),
-                                wait=True,
-                                group=tg,
-                            )
-                    elif tensor == "A":
-                        blk = row * n_shim_mem_A + col
-                        for off, sizes, strides in plan_mod.a_walks(
-                            sp, m, blk, m * n_A_tiles_per_shim
-                        ):
-                            A_hs[col].fill(
-                                src,
-                                tap=_checked(src_n, off, sizes, strides),
-                                wait=True,
-                                group=tg,
-                            )
-                    else:
-                        B_hs[col].fill(
-                            W,
-                            tap=_rebase(tap, W_elems, sp.w_off),
+            for step, tg in TaskGroup.pipelined(n_steps, depth=3):
+                for col in range(n_aie_cols):
+                    gr, lc, rn_col, my_m_blks = sched[col]
+                    if step >= my_m_blks:
+                        continue
+                    mb = gr + step * n_groups
+                    c_off, c_sizes, c_strides = plan_mod.c_walk_col(
+                        sp, m, mb, lc, g, rn_col, n
+                    )
+                    C_hs[col].drain(
+                        ACT,
+                        tap=_as_tap(ACT_elems, c_off, c_sizes, c_strides),
+                        wait=True,
+                        group=tg,
+                    )
+                    for a_off, a_sizes, a_strides in plan_mod.a_walks(
+                        sp, m, mb, n_aie_rows * m, rn_col
+                    ):
+                        A_hs[col].fill(
+                            src,
+                            tap=_as_tap(src_n, a_off, a_sizes, a_strides),
                             wait=True,
                             group=tg,
                         )
+                    b_off, b_sizes, b_strides = plan_mod.b_walk(
+                        sp, lc, g, rn_col, k, n
+                    )
+                    B_hs[col].fill(
+                        W,
+                        tap=_as_tap(W_elems, b_off, b_sizes, b_strides),
+                        wait=True,
+                        group=tg,
+                    )
 
     rt = Runtime(sequence, [A, W, ACT, A_prods, B_prods, C_conses])
     return Program(dev, rt, workers=flat_workers).resolve_program()
@@ -433,7 +358,7 @@ def _make_argparser():
     p.add_argument("--act-elems", type=int, required=True)
     p.add_argument("--mask-on", type=int, default=1)
     p.add_argument("--sink-base", type=int, default=0)
-    p.add_argument("-m", type=int, default=128)
+    p.add_argument("-m", type=int, default=plan_model_mod.DEFAULT_TILE_M)
     p.add_argument("-k", type=int, default=32)
     p.add_argument("-n", type=int, default=32)
     p.add_argument("--n-aie-cols", type=int, choices=[1, 2, 4], default=4)

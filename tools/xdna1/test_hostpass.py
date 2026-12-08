@@ -20,7 +20,8 @@ import plan_model  # noqa: E402
 
 MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx")
 model = shape_inference.infer_shapes(onnx.load(MODEL))
-P = plan_model.build(model, 128)
+P = plan_model.build(model)
+sz = int(getattr(P, "input_size", 320))
 rng = np.random.default_rng(1)
 bad = 0
 
@@ -40,7 +41,7 @@ def dst_ranges(hp):
 
 
 for hp in [st[1] for st in P.steps if st[0] == "host"]:
-    img = rng.standard_normal((320, 320, 3)).astype(np.float32)
+    img = rng.standard_normal((sz, sz, 3)).astype(np.float32)
     n_src = 0 if hp.kind == "planes_img" else region(hp.src)[1]
     src = (
         plan.bf16(rng.standard_normal(n_src).astype(np.float32) * 3) if n_src else None

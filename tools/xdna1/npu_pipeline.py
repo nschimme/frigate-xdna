@@ -158,7 +158,14 @@ class NpuPipeline:
         ]
 
     @classmethod
-    def from_model(cls, model_path, xclbin, stream_dir, wait_timeout_ms=5000, m=128):
+    def from_model(
+        cls,
+        model_path,
+        xclbin,
+        stream_dir,
+        wait_timeout_ms=5000,
+        m=plan_model.DEFAULT_TILE_M,
+    ):
         import make_artifact
         import onnx
         from onnx import shape_inference, utils

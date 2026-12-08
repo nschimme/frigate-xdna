@@ -52,16 +52,21 @@ if not (r.get("model_saved") and r.get("model_loaded")):
     sys.exit(3)
 
 
-def load(p):
-    rgb = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB)
-    arr = (cv2.resize(rgb, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)
-    return np.ascontiguousarray(arr[None])
-
-
 so = ort.SessionOptions()
 so.log_severity_level = 3
 ref = ort.InferenceSession(model_path, so, providers=["CPUExecutionProvider"])
-prof = RawYoloProfile(layout="cxcywh", coordinate_units="pixels", class_count=18)
+in_meta = ref.get_inputs()[0]
+out_meta = ref.get_outputs()[0]
+in_name = in_meta.name
+sz = int(in_meta.shape[2])
+cc = int(out_meta.shape[1]) - 4
+prof = RawYoloProfile(layout="cxcywh", coordinate_units="pixels", class_count=cc)
+
+
+def load(p):
+    rgb = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB)
+    arr = (cv2.resize(rgb, (sz, sz)).astype(np.float32) / 255.0).transpose(2, 0, 1)
+    return np.ascontiguousarray(arr[None])
 
 
 def iou(a, b):
@@ -75,14 +80,16 @@ def iou(a, b):
 lat, refs, matched, zero, nodetector = [], 0, 0, 0, 0
 for p in imgs:
     x = load(p)
-    hdr = {"shape": [1, 3, 320, 320], "dtype": "float32", "model_type": "yologeneric"}
+    hdr = {"shape": [1, 3, sz, sz], "dtype": "float32", "model_type": "yologeneric"}
     t0 = time.perf_counter()
     sock.send_multipart([json.dumps(hdr).encode(), x.tobytes()])
     out = sock.recv()
     lat.append(time.perf_counter() - t0)
     det = np.frombuffer(out, dtype="<f4").reshape(20, 6)
     want = decode_yolo_raw(
-        ref.run(None, {"images": x})[0][0].astype(np.float64), prof, (320.0, 320.0)
+        ref.run(None, {in_name: x})[0][0].astype(np.float64),
+        prof,
+        (float(sz), float(sz)),
     )
     if not det.any():
         zero += 1

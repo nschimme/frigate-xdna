@@ -277,12 +277,53 @@ def layer_geo(sp, m):
     return dict(g, hwp=hwp, M=M, q0=g["O"] + g["q0off"], Wp_in=sp.H + 2)
 
 
-def a_walks(sp, m, blk, rows_per):
+def col_schedule(sp, m, n=32, n_cols=4):
+    """Assign N-tiles and M-row blocks across columns for 4x1 independent execution.
+
+    Returns ``(g, n_groups, cols)`` where ``g`` is the column group width (number of
+    columns working together across channels on one M-block), ``n_groups`` is the
+    number of parallel M-block groups across columns, and ``cols`` is a list of
+    ``(gr, lc, rn_col, my_m_blks)`` per physical column ``0..n_cols-1``.
+    """
+    L = layer_geo(sp, m)
+    total_m_blks = L["M"] // (N_ROWS * m)
+    if sp.N <= 0 or sp.N % n != 0:
+        raise ValueError(f"sp.N={sp.N} must be a positive multiple of {n}")
+    n_tiles = sp.N // n
+    if n_tiles == 1:
+        g, n_groups = 1, n_cols
+    elif n_tiles == 2 and n_cols % 2 == 0:
+        g, n_groups = 2, n_cols // 2
+    else:
+        g, n_groups = min(n_tiles, n_cols), 1
+    cols = []
+    for col in range(n_cols):
+        if n_groups > 1:
+            gr, lc = col // g, col % g
+            rn_col = 1
+        elif col < g:
+            gr, lc = 0, col
+            rn_col = (n_tiles - lc + g - 1) // g
+        else:
+            cols.append((0, 0, 0, 0))
+            continue
+        my_m_blks = (
+            (total_m_blks - gr + n_groups - 1) // n_groups
+            if total_m_blks > gr
+            else 0
+        )
+        if my_m_blks == 0:
+            rn_col = 0
+        cols.append((gr, lc, rn_col, my_m_blks))
+    return g, n_groups, cols
+
+
+def a_walks(sp, m, blk, rows_per, rn_col=1):
     """Shim fills of one A row group (`blk` counts groups of `rows_per` output rows).
 
     Returns list of (offset, sizes, strides) in elements of the source buffer.
     't': one fill per dy, dx outer; 's': one fill per dy from the parity planes;
-    'p': one fill (repeated for R n-passes).
+    'p': one fill (repeated for ``rn_col`` n-passes).
     """
     L = layer_geo(sp, m)
     P, base, c0, cin = sp.in_P, sp.in_base, sp.in_c0, sp.Cin
@@ -308,34 +349,28 @@ def a_walks(sp, m, blk, rows_per):
                 )
             )
         return out
-    R = sp.N // 128
     off = base + P * (L["q0"] + blk * rows_per) + c0
-    if R > 1:
-        return [(off, (R, cin // 32, rows_per, 32), (0, 32, P, 1))]
+    if rn_col > 1:
+        return [(off, (rn_col, cin // 32, rows_per, 32), (0, 32, P, 1))]
     return [(off, (cin // 32, rows_per, 32), (32, P, 1))]
 
 
-def c_walks(sp, m, row, col, sink_base, n=32, cols=4):
-    """Shim drains of one (row step, column).
+def b_walk(sp, lc, g, rn_col, k=32, n=32):
+    """Shim fill of one column's weight + bias tiles for one M-block."""
+    k_tiles = (sp.K + k) // k
+    off = sp.w_off + lc * n
+    if rn_col > 1:
+        return (off, (rn_col, k_tiles, k, n), (g * n, k * sp.N, sp.N, 1))
+    return (off, (k_tiles, k, n), (k * sp.N, sp.N, 1))
 
-    Returns list of (offset, sizes, strides, is_sink). Passes whose n-tile starts
-    at or past Nreal are padding and go to the sink.
-    """
+
+def c_walk_col(sp, m, mb, lc, g, rn_col, n=32):
+    """Shim drain of one column's ``rn_col`` N-tiles for M-block ``mb``."""
     L = layer_geo(sp, m)
-    R = sp.N // (n * cols)
-    jr = sum(1 for j in range(R) if (j * cols + col) * n < sp.Nreal)
-    out = []
-    if jr > 0:
-        off = (
-            sp.out_base
-            + sp.out_P * (L["q0"] + row * N_ROWS * m)
-            + sp.out_c0
-            + col * n
-        )
-        out.append((off, (jr, N_ROWS * m, n), (n * cols, sp.out_P, 1), False))
-    if jr < R:
-        out.append((sink_base, (R - jr, N_ROWS * m, n), (N_ROWS * m * n, n, 1), True))
-    return out
+    off = sp.out_base + sp.out_P * (L["q0"] + mb * N_ROWS * m) + sp.out_c0 + lc * n
+    if rn_col > 1:
+        return (off, (rn_col, N_ROWS * m, n), (g * n, sp.out_P, 1))
+    return (off, (N_ROWS * m, n), (sp.out_P, 1))
 
 
 def walk_bounds(offset, sizes, strides):
@@ -345,39 +380,73 @@ def walk_bounds(offset, sizes, strides):
     return lo, hi
 
 
-def check_layer(sp, m, a_elems, act_elems, sink_base, n_cols=4, a_shims=4):
+def _check_bd_dims(sizes):
+    if len(sizes) > 4:
+        return f"walk has {len(sizes)} dimensions (> 4)"
+    s4 = (1,) * (4 - len(sizes)) + tuple(sizes)
+    if s4[0] > 64:
+        return f"outer repeat dim {s4[0]} exceeds shim BD limit 64"
+    if any(v > 1023 for v in s4[1:]):
+        return f"inner dims {s4[1:]} exceed shim BD limit 1023"
+    return None
+
+
+def check_layer(sp, m, a_elems, w_elems, act_elems, n_cols=4):
     """Static legality of one layer's address walks (hardware-free)."""
     errs = []
-    L = layer_geo(sp, m)
     src_n = a_elems if sp.in_buf == 0 else act_elems
-    rows_per = m * (N_ROWS // a_shims)
+    rows_per = N_ROWS * m
     if sp.in_c0 + sp.Cin > sp.in_P and sp.kind != "s":
         errs.append(
             f"input channels [{sp.in_c0}, {sp.in_c0 + sp.Cin}) exceed pitch {sp.in_P}"
         )
     if sp.kind == "s" and sp.in_c0 + sp.Cin > sp.in_P:
         errs.append("plane channels exceed the plane pitch")
-    for blk in range(L["M"] // rows_per):
-        for off, sizes, strides in a_walks(sp, m, blk, rows_per):
-            lo, hi = walk_bounds(off, sizes, strides)
-            if lo < 0 or hi >= src_n:
-                errs.append(f"A walk out of bounds: blk {blk} [{lo}, {hi}] vs {src_n}")
-                break
+    if sp.N <= 0 or sp.N % 32 != 0:
+        errs.append(f"N={sp.N} must be a positive multiple of 32")
+        return errs
     used_cols = -(-sp.Nreal // 32) * 32
+    if sp.N < used_cols:
+        errs.append(f"N={sp.N} smaller than padded Nreal={used_cols}")
     if sp.out_c0 + used_cols > sp.out_P:
         errs.append(
             f"drained span [{sp.out_c0}, {sp.out_c0 + used_cols}) "
             f"exceeds output pitch {sp.out_P}"
         )
-    for row in range(L["M"] // (N_ROWS * m)):
-        for col in range(n_cols):
-            for off, sizes, strides, is_sink in c_walks(
-                sp, m, row, col, sink_base, 32, n_cols
-            ):
+    g, n_groups, sched = col_schedule(sp, m, 32, n_cols)
+    if sp.kind in ("t", "s") and any(c[2] > 1 for c in sched):
+        errs.append("3x3 layers require at most one n-pass per column")
+    for col, (gr, lc, rn_col, my_m_blks) in enumerate(sched):
+        if my_m_blks == 0:
+            continue
+        off, sizes, strides = b_walk(sp, lc, g, rn_col, 32, 32)
+        bd_err = _check_bd_dims(sizes)
+        if bd_err:
+            errs.append(f"B walk col {col}: {bd_err}")
+        lo, hi = walk_bounds(off, sizes, strides)
+        if lo < 0 or hi >= w_elems:
+            errs.append(f"B walk out of bounds: col {col} [{lo}, {hi}] vs {w_elems}")
+        for mb_idx in range(my_m_blks):
+            mb = gr + mb_idx * n_groups
+            for off, sizes, strides in a_walks(sp, m, mb, rows_per, rn_col):
+                bd_err = _check_bd_dims(sizes)
+                if bd_err:
+                    errs.append(f"A walk mb {mb} col {col}: {bd_err}")
                 lo, hi = walk_bounds(off, sizes, strides)
-                if lo < 0 or hi >= act_elems:
+                if lo < 0 or hi >= src_n:
                     errs.append(
-                        f"C drain out of bounds: row {row} col {col} "
-                        f"sink={is_sink} [{lo}, {hi}] vs {act_elems}"
+                        f"A walk out of bounds: mb {mb} col {col}"
+                        f" [{lo}, {hi}] vs {src_n}"
                     )
+                    break
+            off, sizes, strides = c_walk_col(sp, m, mb, lc, g, rn_col, 32)
+            bd_err = _check_bd_dims(sizes)
+            if bd_err:
+                errs.append(f"C drain mb {mb} col {col}: {bd_err}")
+            lo, hi = walk_bounds(off, sizes, strides)
+            if lo < 0 or hi >= act_elems:
+                errs.append(
+                    f"C drain out of bounds: mb {mb} col {col}"
+                    f" [{lo}, {hi}] vs {act_elems}"
+                )
     return errs
