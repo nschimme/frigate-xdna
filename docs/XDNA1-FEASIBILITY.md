@@ -428,9 +428,29 @@ Only those few readers need a workaround: read the full-width map with zero weig
 layers), or drain twice (slot + contiguous copy); the SPPF pools can run chained in one core on the 25.6 KB 10x10 map
 with explicit bounds (-inf padding for free); AvgPool 2x2 can be a fixed-weight GEMM (K = 4*Cin) through a two-slab tap walk.
 
-### Open before building the epilogue core
-1. Allocation table (region, channel offset, pixel stride, Wp, H, W, guards) emitted by the emulator and consumed by the
-   generator; the emulator reads and writes one flat arena through it.
-2. Measure one strided DDR->DDR copy on NPU1 (layer 1's parity-plane split) for time and BD count.
-3. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU -> bf16 -> re-zero; test on a real layer pair chained
-   through the arena with taps, verified against the emulator's golden tensors.
+### Allocation table and arena-backed emulator (`tools/xdna1/layout_emulator.py`, `tools/xdna1/alloc_table.json`)
+The emulator now reads and writes **one flat arena** through the allocation plan: a tensor feeding a Concat is allocated as a
+channel slot inside the concat output's region (pixel stride = Ctot, channel offset c0), concat nodes are zero-copy, and Slice/Split
+outputs are views of their source; a slice source that feeds a concat inherits the slot so its slices land in place. Result: 65
+tensors slotted into 46 distinct slots, **zero copy fallbacks**, 196 tensors in total, arena 16.3 M elements (32.7 MB as bf16, no
+liveness reuse). In fp32 mode every one of the 139 layers is still within 9.6e-6 of ORT (median 1.0e-6) and the detections match,
+so the table (per tensor: region, region offset, channel offset, pixel stride, H, W, C, Wp, pixels, guard, data origin) validates
+and is what the generator consumes. Largest regions are the 80x80 maps (1.9 MB bf16 each).
+
+### Strided DDR->DDR copy on NPU1 (`tools/xdna1/kernels/strided_copy.py`)
+One transfer through a memtile (shim -> memtile -> shim ObjectFifo, one row per element), source and destination row strides:
+| copy (layer 1) | size | correct | dispatch / empty overhead / on-device |
+|---|---|---|---|
+| even-row plane split: 80 rows x 5184 elems, source row stride 2*Wp*C | 0.83 MB | yes | 392 / 127 / **265 us** |
+| shared-border -> std re-layout: 80 rows x 5120 elems, stride 81 -> 82 pixels | 0.82 MB | yes | 382 / 125 / **257 us** |
+About 3.2 GB/s per transfer as a standalone dispatch. Both access patterns work as single transfers (no per-row BDs). Summed over
+the four non-host-prepared stride-2 layers (plane builds 1.66 + 0.84 + 0.43 + ... MB and re-layouts 0.82 + 0.43 + ... MB, about
+4.5 MB), that is roughly **1.4 ms per frame** if run at this rate, ~7% on top of the ~20 ms GEMM floor; inside the main dispatch
+they would be shim tasks between layers (not yet built).
+
+### Remaining before / with the epilogue core
+1. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU -> bf16 -> re-zero; test on a real layer pair chained through the
+   arena with taps, verified against the emulator's golden tensors for that pair.
+2. Generator reading `alloc_table.json`: per-layer A walks with pixel stride Ctot (20 1x1 convs read slots), 3 SPPF/AvgPool and 2 3x3
+   slot readers special-cased, shim tasks for the stride-2 / resize passes.
+3. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).

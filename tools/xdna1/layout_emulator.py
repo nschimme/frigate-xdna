@@ -79,6 +79,67 @@ class FM:
 
 USED = collections.Counter()
 ERR = {}
+PLAN = {}      # tensor -> (region_id, c0, Ctot); region_id = name of the tensor that owns the region
+REGIONS = {}   # region_id -> dict(off, N, Ctot, H, W)
+ARENA = None
+NEXT = [None]  # name of the tensor the next op output is allocated for
+TABLE = []
+COPIES = collections.Counter()
+
+
+def plan_slots(g, shapes):
+    """Assign channel slots: concat inputs live inside the concat output's region; slice sources inherit."""
+    prod = {o: n for n in g.node for o in n.output}
+    plan = {}
+    concats = [n for n in g.node if n.op_type == "Concat" and "/model.29/" not in n.name]
+    for n in reversed(concats):                       # outputs first, so nested concats resolve
+        out = n.output[0]
+        R, base = plan.get(out, (out, 0))[:2]
+        plan.setdefault(out, (R, base))
+        c = 0
+        for t in n.input:
+            C = shapes[t][1]
+            p = prod.get(t)
+            target, c_t = t, c
+            if p is not None and p.op_type in ("Slice", "Split"):  # the slice source owns the slot (slices are views)
+                src = p.input[0]
+                start = 0
+                if p.op_type == "Slice":
+                    start = int(INIT[p.input[1]][0])
+                else:
+                    sizes = [int(v) for v in INIT[p.input[1]]]
+                    start = sum(sizes[:list(p.output).index(t)])
+                target, c_t = src, c - start
+            if target in plan and plan[target][:2] != (R, base + c_t):
+                COPIES[f"concat input {t} already slotted elsewhere"] += 1   # needs an explicit copy
+            else:
+                plan[target] = (R, base + c_t)
+            c += C
+    return plan
+
+
+def new_fm(H, W, C):
+    """Allocate (or view) the output FM for the tensor named in NEXT[0]."""
+    name = NEXT[0]
+    fm = FM(H, W, C, buf=np.zeros((1, 1), np.float32))   # shape only; buf replaced below
+    slot = PLAN.get(name)
+    R_ = slot[0] if slot is not None else name
+    if R_ not in REGIONS:
+        Ctot = SHAPES[R_][1] if R_ in SHAPES else C
+        n_pix = FM(H, W, 1).N
+        off = REGIONS.setdefault("_next", {"v": 0})["v"]
+        REGIONS["_next"]["v"] = off + n_pix * Ctot
+        REGIONS[R_] = dict(off=off, N=n_pix, Ctot=Ctot, H=H, W=W)
+    if slot is not None:
+        R, c0 = slot
+        reg = REGIONS[R]
+        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])[:, c0:c0 + C]
+        TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=R, region_off=reg["off"], c0=c0, pixel_stride=reg["Ctot"], pixels=fm.N, guard_front=fm.G, origin=fm.O))
+    else:
+        reg = REGIONS[name]
+        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])
+        TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=name, region_off=reg["off"], c0=0, pixel_stride=C, pixels=fm.N, guard_front=fm.G, origin=fm.O))
+    return fm
 
 
 def conv_s1(fm, w, b, silu, groups):
@@ -101,7 +162,7 @@ def conv_s1(fm, w, b, silu, groups):
     acc += b[None, :]
     if silu:
         acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
-    out = fm.like(Cout)
+    out = new_fm(fm.H, fm.W, Cout)
     out.buf[q0:q0 + M] = bf16(acc)
     out.buf *= out.mask()[:, None]            # NEW: border / garbage / spill re-zeroing
     USED[f"conv{kh}x{kw}s1" + ("g" if groups > 1 else "")] += 1
@@ -144,7 +205,7 @@ def conv_s2(fm, w, b, silu):
         acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
     acc = bf16(acc)
     # per-row re-layout pass (NEW): shared-border rows (Wo data + 1 border) -> std layout (Wo + 2)
-    out = FM(Ho, Wo, Cout)
+    out = new_fm(Ho, Wo, Cout)
     for i in range(Ho):
         out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = acc[i * Wo1:i * Wo1 + Wo]
     USED["conv3x3s2 (parity planes + 2 per-row passes)"] += 1
@@ -157,7 +218,7 @@ def avgpool2(fm):
     M = -(-fm.H * Wp // BLK) * BLK
     q0 = fm.O - 1
     a = sum(fm.buf[q0 + o:q0 + o + M] for o in (0, 1, Wp, Wp + 1)) * np.float32(0.25)
-    out = fm.like(fm.C)
+    out = new_fm(fm.H, fm.W, fm.C)
     out.buf[q0:q0 + M] = bf16(a)
     m = out.mask().copy()
     d = out.data_idx().reshape(fm.H, fm.W)
@@ -177,7 +238,7 @@ def maxpool5(fm):
     for u in range(5):
         for v in range(5):
             out = np.maximum(out, p[u:u + fm.H, v:v + fm.W])
-    r = FM(fm.H, fm.W, fm.C)
+    r = new_fm(fm.H, fm.W, fm.C)
     r.buf[r.data_idx()] = out.reshape(-1, fm.C)
     USED["maxpool5x5 (valid-window max; needs -inf pad)"] += 1
     return r
@@ -185,7 +246,7 @@ def maxpool5(fm):
 
 def resize2(fm):
     """Nearest x2 (asymmetric, floor): per-row pass duplicating pixels (NEW)."""
-    out = FM(fm.H * 2, fm.W * 2, fm.C)
+    out = new_fm(fm.H * 2, fm.W * 2, fm.C)
     for y in range(fm.H):
         src = fm.buf[fm.O + y * fm.Wp: fm.O + y * fm.Wp + fm.W]
         row = np.repeat(src, 2, axis=0)
@@ -211,7 +272,14 @@ def main():
     m = shape_inference.infer_shapes(onnx.load(MODEL))
     g = m.graph
     init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+    global INIT, PLAN, REGIONS, ARENA, SHAPES
+    INIT = init
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in list(g.value_info) + list(g.input)}
+    SHAPES = shapes
+    ARENA = np.zeros(int(os.environ.get('ARENA_ELEMS', 400_000_000)), np.float32)
     silu = silu_map(g)
+    PLAN.update(plan_slots(g, shapes))
+    print(f'slot plan: {len(PLAN)} tensors slotted, copy fallbacks: {dict(COPIES)}')
     skip = set()
     for n in g.node:
         if n.op_type == "Sigmoid" and n.input[0] in silu:
@@ -258,6 +326,7 @@ def main():
                 groups = a["group"].i if "group" in a else 1
                 strides = list(a["strides"].ints) if "strides" in a else [1, 1]
                 has = n.output[0] in silu
+                NEXT[0] = silu[n.output[0]] if has else n.output[0]
                 out = conv_s2(ins[0], w, b, has) if strides == [2, 2] else conv_s1(ins[0], w, b, has, groups)
                 oname = silu[n.output[0]] if has else n.output[0]
                 env[oname] = out
@@ -266,27 +335,33 @@ def main():
                 e = np.abs(out.to_nchw() - rv).max() / (np.abs(rv).max() + 1e-9)
                 ERR[oname] = max(ERR.get(oname, 0.0), float(e))
             elif t == "Add":
-                o = FM(ins[0].H, ins[0].W, ins[0].C); o.buf = bf16(ins[0].buf + ins[1].buf); env[n.output[0]] = o
+                NEXT[0] = n.output[0]; o = new_fm(ins[0].H, ins[0].W, ins[0].C); o.buf[:] = bf16(ins[0].buf + ins[1].buf); env[n.output[0]] = o
                 USED["add (flat, same layout)"] += 1
             elif t == "Concat":
-                o = FM(ins[0].H, ins[0].W, sum(i.C for i in ins)); o.buf = np.concatenate([i.buf for i in ins], axis=1)
-                env[n.output[0]] = o; USED["concat (channel slots)"] += 1
+                NEXT[0] = n.output[0]; o = new_fm(ins[0].H, ins[0].W, sum(i.C for i in ins))
+                c = 0
+                for i in ins:  # no copy when the producer already wrote into its slot (same address, same stride)
+                    want = o.buf.__array_interface__["data"][0] + c * 4
+                    if i.buf.__array_interface__["data"][0] != want or i.buf.strides != o.buf.strides:
+                        o.buf[:, c:c + i.C] = i.buf; COPIES["concat input copied (not slotted)"] += 1
+                    c += i.C
+                env[n.output[0]] = o; USED["concat (channel slots, zero-copy when slotted)"] += 1
             elif t == "Split":
                 sizes = [int(v) for v in init[n.input[1]]] if len(n.input) > 1 else None
                 c = 0
                 for o_name, s in zip(n.output, sizes):
-                    o = FM(ins[0].H, ins[0].W, s); o.buf = ins[0].buf[:, c:c + s].copy(); env[o_name] = o; c += s
+                    o = FM(ins[0].H, ins[0].W, s, buf=ins[0].buf[:, c:c + s]); env[o_name] = o; c += s
                 USED["split (channel ranges)"] += 1
             elif t == "Slice":
                 starts, ends = int(init[n.input[1]][0]), int(init[n.input[2]][0])
-                o = FM(ins[0].H, ins[0].W, ends - starts); o.buf = ins[0].buf[:, starts:ends].copy(); env[n.output[0]] = o
+                o = FM(ins[0].H, ins[0].W, ends - starts, buf=ins[0].buf[:, starts:ends]); env[n.output[0]] = o
                 USED["slice (channel range)"] += 1
             elif t == "AveragePool":
-                env[n.output[0]] = avgpool2(ins[0])
+                NEXT[0] = n.output[0]; env[n.output[0]] = avgpool2(ins[0])
             elif t == "MaxPool":
-                env[n.output[0]] = maxpool5(ins[0])
+                NEXT[0] = n.output[0]; env[n.output[0]] = maxpool5(ins[0])
             elif t == "Resize":
-                env[n.output[0]] = resize2(ins[0])
+                NEXT[0] = n.output[0]; env[n.output[0]] = resize2(ins[0])
             elif n.output[0] in head_tensors or n.input[0] in head_tensors:
                 pass
         # CPU head from the six head-conv outputs (converted to float NCHW)
@@ -309,6 +384,10 @@ def main():
         print(f"{os.path.basename(p)}: ref dets {len(d_ref)}, matched (IoU>0.5) {found}; head output max rel err "
               f"{np.abs(out - rout).max() / (np.abs(rout).max() + 1e-9):.2e}")
     print(f"TOTAL reference detections {tot['found']}, matched {tot['match']}")
+    import json
+    tab = {"arena_elements": int(REGIONS["_next"]["v"]), "arena_bytes_bf16": int(REGIONS["_next"]["v"]) * 2, "tensors": TABLE[:len(TABLE) // NIMG]}
+    json.dump(tab, open("/sp/alloc_table.json", "w"))
+    print(f"allocation table: {len(tab['tensors'])} tensors, arena {tab['arena_elements']/1e6:.1f} M elements ({tab['arena_bytes_bf16']/1e6:.1f} MB as bf16); copy fallbacks: {dict(COPIES)}")
     print("\nmechanisms used per frame:")
     for k, v in sorted(USED.items()): print(f"  {k}: {v // NIMG}")
     errs = sorted(ERR.items(), key=lambda kv: -kv[1])
