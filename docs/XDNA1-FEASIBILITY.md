@@ -610,11 +610,18 @@ adjacent to copies; (d) CPU strided copies (~4.5 MB per frame, but the NPU must 
 `bench_pair.py` with `ZERO_ONCE=1`: arena zeroed once at allocation, then **300 frames with changing inputs**, no further zeroing: worst per-layer rel err 5.1e-3, **0 non-zero border/spill
 values on every frame** (both 3x3 layers). The in-epilogue mask is the only re-zero and works in steady state.
 
+### Tap-walk cost at m=128 and a rough frame figure (same session, one-shot; this host is loaded and run-to-run noise is ~10-15%)
+K=9*Cin GEMM proxy with the epilogue core (`whole_array_table_epi.py`, table `2048:1152:128` x2, m=128): **1.10 ms for two layers (550 us/layer)**; the tap pair (`conv3x3_pair.py`, 4 A shims): **1355 us
+(677 us/layer)** => the three-fill tap walk costs **~+23%** per 3x3 layer at m=128 (it was +16-20% at m=64 without the epilogue). Rough frame figure, not a measurement: the 22.6 ms
+GEMM-shaped table with ~+23% on the 81 3x3 layers (roughly three quarters of the time) is ~26-27 ms, plus ~1-2 ms for the extra MACs of the Add-as-slots scheme (+14.9% conv MACs on 30
+layers' consumers), plus ~1.4 ms of stride-2 copies (if they run in-dispatch at 3.2 GB/s) and the layer-0 host path: **on the order of 30 ms per frame (~33 fps)** if the copy strategy does not
+cost more than that. Still unmeasured as one dispatch: everything above together on the real table.
+
 ### Remaining
 1. Decide the stride-2 / resize copy strategy (options above), then measure it as a pipeline (host CPU per frame, context-switch cost if two xclbins).
 2. Residual Add: pitch rule for slot widths (multiples of 32 or ordering), drain-twice for the 43 tensors feeding both a slot and a 3x3 reader, emulator update, then BD/channel check with the extra C drain.
 3. rn > 1 test: a 1x1 producer with N=256 reading a padded map (plain A walk rebased to pixel O-1) feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
 4. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair against the emulator's golden tensors; slotted narrow producer into a 3x3 slot reader (`/m/model.2`); 48-channel layer.
-5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table (timing only) at m=128 with the tap walk (the 22.6 ms figure is GEMM-shaped; K=9*Cin GEMM proxy vs the pair
-   shows ~+16-20% for taps at m=64).
-6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes).
+5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table as one dispatch (timing only), then a numerically verified end-to-end frame against the emulator.
+6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes); a runnable sidecar around it
+   (the frigate-xdna manager already provides the Frigate-facing protocol, cache and tests; the XDNA1 worker and compile backend are what remain to build).
