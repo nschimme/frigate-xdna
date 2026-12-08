@@ -27,11 +27,17 @@ for a, b in P.segments:
 def rng_region(tensor):
     s = P.slots[tensor]; r = P.regions[s.region]; return r["base"], r["pix"] * r["pitch"]
 def src_ranges(hp):
-    return [rng_region(hp.src)]
+    return [] if hp.kind == 'planes_img' else [rng_region(hp.src)]
 def dst_ranges(hp):
     if hp.kind.startswith("planes"):
         w = len(P.slots[hp.src].li); n = hp.info["pix"] * w; return [(hp.info["E"], n), (hp.info["O"], n)]
     return [rng_region(hp.dst)]
+def put_image_planes(hp, img):
+    info = hp.info; H = info["level"]; Wp = H + 2; bits = plan.bf16_bits(img)
+    E = dev16[info["E"]: info["E"] + info["pix"] * 32].reshape(info["pix"], 32)[:(H // 2) * Wp].reshape(H // 2, Wp, 32)
+    O = dev16[info["O"]: info["O"] + info["pix"] * 32].reshape(info["pix"], 32)[:(H // 2 + 1) * Wp].reshape(H // 2 + 1, Wp, 32)
+    E[:, 1:H + 1, :3] = bits[0::2]; O[1:, 1:H + 1, :3] = bits[1::2]
+    for off in (info["E"], info["O"]): bC.sync(TO, info["pix"] * 64, off * 2)
 def pull(rs):   # device -> host fp32 for these ranges
     for off, n in rs:
         bC.sync(FROM, n * 2, off * 2); ex.arena[off:off + n] = plan.from_bf16_bits(dev16[off:off + n])
@@ -49,14 +55,16 @@ for pth in IMGS:
     im = cv2.cvtColor(cv2.imread(pth), cv2.COLOR_BGR2RGB); x = (cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None].copy()
     c_frame0 = time.thread_time(); p_frame0 = time.process_time(); w_frame0 = time.perf_counter(); cwait = 0.0
     if not NOCLEAR: dev16[:] = 0; bC.sync(TO); ex.arena[:] = 0
-    t0 = time.perf_counter(); ex.layer0(x[0].transpose(1, 2, 0)); T["layer0"].append(time.perf_counter() - t0)
-    t0 = time.perf_counter(); rs = [rng_region(P.layer0["out"])]; push(rs); T["push0"].append(time.perf_counter() - t0)
+    img = np.ascontiguousarray(x[0].transpose(1, 2, 0)); T["layer0"].append(0.0); T["push0"].append(0.0)
     th = tdev = 0.0; steps = P.steps; i = 0
     while i < len(steps):
         st = steps[i]
         if st[0] == "special": i += 1; continue
         if st[0] == "host":
-            t0 = time.perf_counter(); hp = st[1]; pull(src_ranges(hp)); (ex.planes if hp.kind.startswith("planes") else ex.host_map)(hp); push(dst_ranges(hp)); th += time.perf_counter() - t0; i += 1; continue
+            t0 = time.perf_counter(); hp = st[1]
+            if hp.kind == 'planes_img': put_image_planes(hp, img)
+            else: pull(src_ranges(hp)); (ex.planes if hp.kind.startswith("planes") else ex.host_map)(hp); push(dst_ranges(hp))
+            th += time.perf_counter() - t0; i += 1; continue
         j = i
         while j < len(steps) and steps[j][0] == "layer": j += 1
         seg = (steps[i][1], steps[j - 1][1] + 1)

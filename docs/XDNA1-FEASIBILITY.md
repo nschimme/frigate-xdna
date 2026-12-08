@@ -766,9 +766,15 @@ Method: per-frame CPU of the whole pipeline (layer 0, host passes, syncs, device
 - So the NPU path is already **~1.1x cheaper than ORT 1 thread and ~1.5x cheaper than ORT 4 threads in core-ms**, before layer 0 moves onto the NPU (-20 ms) and before any native host code; with layer 0 on the NPU the pipeline is ~19 core-ms (about 2.5x cheaper than 1-thread ORT, ~3.3x vs 4 threads), at ~50 ms wall.
 - Per-frame arena clear (`dev16[:] = 0`, 31.7 MB sync + `ex.arena[:] = 0`) is **not needed: head outputs are bit-identical on all 8 frames without it** (zero once at startup); NOCLEAR is now the default path to use (the flag stays to re-verify).
 
+### Layer 0 on the NPU
+Layer 0 (3x3 stride 2, Cin = 3, 320x320 -> 160x160x32) is now an ordinary `s` layer: the image is split by the host into row-parity planes with a **32-element pitch (3 real channels, the other 29 stay zero and are written once)**, weights stored with 29 zero rows (K = 288, 9x more MACs than needed, which is
+irrelevant at this size). New host pass `planes_img` (written straight into the mapped buffer, only the 3 real channels per pixel). The plan is now **141 layer entries in 8 segments** (layer 0 is its own segment: its output needs the host plane split for layer 1), arena 38.4 MB, weights 22.8 MB; static check 0 errors; fp32 CPU executor unchanged (worst 2.05e-5 vs ORT), bf16 plan 10 frames 11/11.
+Hardware: inject test of layer 0 PASS (err 3.4e-3, 0 stray, 0 non-zero-where-zero), **3.08 ms** (p50; min 3.02) for the 160x160 layer.
+**Whole frame (16 real frames, `run_frame_fast.py`, 8 NPU segments): 13/13 detections matched, IoU mean 0.998 / min 0.993, |score delta| max 0.009. Wall 54.6 ms per frame (~18 fps; NPU 34.3 ms, host passes + syncs + head readback 16.9 ms), main-thread CPU 21.1 core-ms (process 25.0), of which 1.0 core-ms during the device waits.**
+Against ORT on this CPU: **47 core-ms (1 thread) / 62-65 core-ms (4 threads, 16-20 ms wall) -> the NPU path is 2.2x cheaper than 1-thread ORT and ~3x cheaper than 4-thread ORT in core-ms**, still with the host passes and head decode in plain numpy/ORT. Latency is ~3x ORT's 4-thread wall time, i.e. a CPU-offload trade, not a speed-up.
+
 ### Remaining
-1. Layer 0 on the NPU (Cin = 4 parity planes, one 32-element chunk per dy, zero weight rows, K = 96) plus the host-side input conversion into the planes.
-2. Profile the host passes per pass (planes / avg planes / max-pool / resize / head readback; sync vs bf16 conversion vs compute) before writing native code; native bf16 in place on the mapped buffer is likely the fix. Check whether the 2x nearest resize can become a repeated-pixel A walk.
-3. Throughput: two arenas so frame B's segments run while frame A's host passes do.
-4. Tuning of the slow levels (40x40 3x3 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
-5. A runnable sidecar wired into the frigate-xdna manager (NPU1 target profile, weights packed at prepare time, segment streams as artifacts).
+1. Profile the host passes per pass (planes / avg planes / max-pool / resize / head readback; sync vs bf16 conversion vs compute) before writing native code; native bf16 in place on the mapped buffer is likely the fix. Check whether the 2x nearest resize can become a repeated-pixel A walk.
+2. Throughput: two arenas so frame B's segments run while frame A's host passes do (host passes serialize with the NPU today).
+3. Tuning of the slow levels (40x40 3x3 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
+4. A runnable sidecar wired into the frigate-xdna manager (NPU1 target profile, weights packed at prepare time, segment streams as artifacts).

@@ -76,13 +76,13 @@ class TestPlanModelSynthetic(unittest.TestCase):
 
     def test_layers_and_specs(self):
         kinds = [(l.spec.kind, l.spec.mode, l.spec.Nreal) for l in self.P.layers]
-        self.assertEqual(kinds, [("p", 1, 64), ("t", 1, 32), ("p", 0, 18)])
-        head = self.P.layers[2].spec
+        self.assertEqual(kinds, [("s", 1, 64), ("p", 1, 64), ("t", 1, 32), ("p", 0, 18)])
+        head = self.P.layers[3].spec
         self.assertEqual(head.Cin, 96)                                # stored width of the concat: 32 + 2 x 32
         self.assertEqual(head.N, 128)
 
     def test_consumer_weights_duplicate_the_add_rows(self):
-        head = self.P.layers[2]
+        head = self.P.layers[3]
         li = self.P.slots["cat"].li
         w = head.w                                                    # (18, 96, 1, 1) stored weights
         np.testing.assert_array_equal(w[:, 32:64], w[:, 64:96])       # x and y terms of the sum share their weights
@@ -100,8 +100,8 @@ class TestPlanModelReal(unittest.TestCase):
         P = plan_model.build(shape_inference.infer_shapes(onnx.load(os.environ["MODEL"])), 128)
         self.assertEqual(plan_model.check(P), [])
         self.assertEqual(P.copies, [])
-        self.assertEqual(len(P.layers), 140)
-        self.assertEqual(len(P.segments), 7)
+        self.assertEqual(len(P.layers), 141)
+        self.assertEqual(len(P.segments), 8)
 
 
 if __name__ == "__main__":

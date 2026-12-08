@@ -12,7 +12,7 @@ model = shape_inference.infer_shapes(onnx.load(MODEL))
 t0 = time.time(); P = plan_model.build(model, 128)
 errs = plan_model.check(P); print(f"plan built in {time.time() - t0:.1f}s: {len(P.layers)} layer entries, {len(P.segments)} segments, static check errors: {len(errs)}")
 ex = plan_exec.Exec(P, model, fp32=(mode == "fp32"))
-names = [l.out_tensor for l in P.layers if l.entry == 0] + [P.layer0["out"]]
+names = list(dict.fromkeys(l.out_tensor for l in P.layers if l.entry == 0))
 ext = onnx.ModelProto(); ext.CopyFrom(model)
 for t in names: ext.graph.output.append(helper.make_tensor_value_info(t, TensorProto.FLOAT, None))
 so = ort.SessionOptions(); so.log_severity_level = 3

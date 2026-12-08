@@ -61,6 +61,13 @@ class Exec:
         for k in range(1, H // 2 + 1): Op[k * Wp_in:(k + 1) * Wp_in] = pad[2 * k]
         self.arena[info["E"]: info["E"] + E.size] = E.reshape(-1); self.arena[info["O"]: info["O"] + Op.size] = Op.reshape(-1)
 
+    def planes_img(self, hp):
+        """layer 0's input: the image (H, H, 3) in row-parity planes, 32-pitch, only the 3 real channels written (the pad channels stay 0)"""
+        info = hp.info; H = info["level"]; Wp_in = H + 2; img = self.rnd(self.img)
+        E = self.arena[info["E"]: info["E"] + info["pix"] * 32].reshape(info["pix"], 32); O = self.arena[info["O"]: info["O"] + info["pix"] * 32].reshape(info["pix"], 32)
+        Ev = E[:(H // 2) * Wp_in].reshape(H // 2, Wp_in, 32); Ov = O[:(H // 2 + 1) * Wp_in].reshape(H // 2 + 1, Wp_in, 32)
+        Ev[:, 1:H + 1, :3] = img[0::2]; Ov[1:, 1:H + 1, :3] = img[1::2]
+
     def host_map(self, hp):
         src = self.get(hp.src)
         if hp.kind == "maxpool":
@@ -120,12 +127,12 @@ class Exec:
 
     def run(self, img_hwc, log=None, snap=None, snaps=None):
         """snap: set of layer indices to snapshot (arena copy before and after that layer) into the dict snaps"""
-        self.layer0(img_hwc)
+        self.img = img_hwc
         for st in self.P.steps:
             if st[0] == "special": continue
             if st[0] == "host":
                 hp = st[1]
-                (self.planes if hp.kind.startswith("planes") else self.host_map)(hp)
+                (self.planes_img if hp.kind == "planes_img" else self.planes if hp.kind.startswith("planes") else self.host_map)(hp)
             else:
                 l = self.P.layers[st[1]]
                 if snap is not None and st[1] in snap: pre = self.arena.copy()

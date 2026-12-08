@@ -209,15 +209,21 @@ def build(model, m=128):
             w, b = init[n.input[1]], init[n.input[2]]
             kh = w.shape[2]
             out = silu.get(n.output[0], n.output[0]); mode = 1 if n.output[0] in silu else 0
-            if first_conv and n.input[0] == "images":
-                first_conv = False
-                steps.append(("special", "layer0", n.name)); P.layer0 = dict(node=n.name, w=w, b=b, out=out)
-                continue
+            from_image = first_conv and n.input[0] == "images"
+            if from_image:
+                P.layer0 = dict(node=n.name, w=w, b=b, out=out)       # kept for the CPU reference path (plan_exec.Exec.layer0)
             first_conv = False
             kind = "p" if kh == 1 else ("s" if stride == [2, 2] else "t")
             osl = slots[out]; orr = regions[osl.region]
             wd = _dense(w, groups)
-            if kind == "s":
+            if kind == "s" and from_image:                  # layer 0 on the NPU: the image, zero-padded to 32 channels, split into row-parity planes by the host
+                li = [0, 1, 2] + [-1] * 29; Hin = 320
+                pl = plan.plane_pix(Hin, m)
+                planes[n.name] = dict(E=base, O=base + pl * 32, pitch=32, pix=pl, src="images", avg=False, level=Hin)
+                base += 2 * pl * 32
+                steps.append(("host", HostPass("planes_img", "images", n.name, planes[n.name])))
+                in_base, in_P, in_c0, ib2, lvl = planes[n.name]["E"], 32, 0, planes[n.name]["O"], Hin
+            elif kind == "s":
                 t_in = n.input[0]; avg = prod.get(t_in) is not None and prod[t_in].op_type == "AveragePool"
                 src_t = prod[t_in].input[0] if avg else t_in
                 isl = slots[src_t]; li = isl.li; Hin = isl.level
