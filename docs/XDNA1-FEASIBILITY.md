@@ -232,3 +232,43 @@ output buffer from DDR. Built with `-M 512 -K 256 -N 128 -N2 128`, bf16 -> bf16,
    decode and NMS run on the CPU every frame. Measure end-to-end CPU per frame; consider converting
    layout on the NPU. Keep shapes specialized at compile time (if `--dynamic` builds instruction streams
    on the host per dispatch it costs CPU every frame).
+
+## N-layer chain with a fixed buffer set (`tools/xdna1/kernels/whole_array_chainN.py`, `bench_chainN.py`)
+One dispatch, three buffers whatever the depth: `A` (input), `W` (all weight matrices back to back), `ACT`
+(all layer outputs back to back; layer l reads layer l-1's region via a rebased `TensorAccessPattern`
+offset, so arena offsets, and later Concat/Split as column ranges, are expressible). Test chain: L
+consecutive GEMMs of M=1664, K=N=128 (1x1-conv shape at the 40x40 level), bf16 -> bf16, 4 columns.
+
+Correctness (hardware): every layer vs a reference fed with the device's previous layer, max rel err
+4e-3 .. 8e-3 (bf16 accumulation); 1000 runs with fixed inputs, readback every 10th run bitwise identical
+(0 mismatches); 40 runs with changing inputs all within tolerance. Descriptor-reuse warning: **fixed** by
+awaiting the A/B fills as well as the C drains (`wait=True` on all transfers; zero aiecc warnings).
+
+| design | L | sync p50 | per layer | process CPU / dispatch | per layer |
+|---|---|---|---|---|---|
+| awaited A/B fills (warning-free) | 1 | 638 us | 638 us | 49 us | 49 us |
+| awaited A/B fills | 2 | 1135 us | 568 us | 53 us | 27 us |
+| awaited A/B fills | 4 | 2098 us | 524 us | 88 us | 22 us |
+| awaited A/B fills | 8 | 4051 us | 506 us | 147 us | 18 us |
+| A/B fills not awaited (8-12 warnings) | 1 | 398 us | 398 us | 43 us | 43 us |
+| A/B fills not awaited | 4 | 1166 us | 292 us | 53 us | 13 us |
+
+Findings:
+- Chaining works and is deterministic, but costs **~0.3-0.5 ms per layer** at this shape (0.1-0.19 TOPS),
+  well above the optimistic queued-cost estimate. Extrapolated to 139 convs that is ~40-70 ms of NPU time
+  per frame, i.e. roughly 15-25 fps, below the assumed 30 fps gate. Awaiting the A/B fills (to remove the
+  hazard warning) costs ~1.8x; the layer barrier and per-layer pipeline fill/drain add a fixed cost.
+- Host CPU per dispatch grows with chain length (53 -> 88 -> 147 us for L = 2/4/8, ~15-20 us per layer, about
+  half of separate dispatches). The instruction stream grows ~27 KB per layer (214 KB at L=8); 140 layers
+  would be ~3.7 MB. Extrapolated host CPU: ~2-3 ms per frame from the submitter alone.
+- Per-layer cost is not just compute: K=128 is only 4 k-iterations per tile, and each layer pays an
+  RTP/barrier handshake plus a pipeline fill and drain. Deeper fusion (several layers resident per
+  column pass, like `ml/bottleneck`/`resnet` depth-first designs) is what would cut it, not more chaining.
+
+### Where this leaves the gate
+- 30 fps at < 5% of a core is not reachable with GEMM-per-layer chaining as built. ~15-25 fps with a few %
+  of a core for dispatch is plausible; whether that is enough for Frigate (typically 5-10 fps per camera, shared
+  across cameras) is the user's call: the stated goal is freeing CPU/GPU for heavier models, not latency.
+- Biggest remaining risks, in order: 3x3 convolution through padded DMA taps (81 layers), the fp32
+  accumulate + SiLU epilogue, per-layer overhead (fusion), and per-frame host work (NCHW f32 -> HWC bf16,
+  DFL decode, NMS).
