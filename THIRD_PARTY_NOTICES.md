@@ -67,6 +67,9 @@ Advanced Micro Devices, Inc.) from the installed `mlir_aie` wheel at compile
 time; neither is copied into this repository.
 
 **Toolchain installed at image build time, not stored in this repository.**
+(Apache-2.0 section 4(d) check: neither `Xilinx/mlir-aie` at `0b57a9b` nor
+`Xilinx/llvm-aie` at `f09f544d` has a NOTICE file; the mlir-aie repository
+`LICENSE` is byte-identical to `licenses/Apache-2.0-with-LLVM-exception.txt`.)
 
 * `mlir_aie` (Xilinx/mlir-aie), Apache-2.0 WITH LLVM-exception. The wheel also
   bundles `eudsl_python_extras`, which carries its own LICENSE inside the wheel.

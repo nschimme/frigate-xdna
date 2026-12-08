@@ -22,12 +22,13 @@ import onnx
 import onnxruntime as ort
 from onnx import helper, numpy_helper, shape_inference
 
-sys.path.insert(0, "/sp/detector")
-sys.path.insert(0, "/sp/tools")
+sys.path.insert(0, os.environ.get("DETECTOR_DIR", "."))   # the apple-silicon-detector `detector/` directory (model_util), research script only
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
 from model_util import post_process_yolo  # noqa: E402
 
-MODEL = "/sp/model-yolov9s/yolov9-s-v22-best_320.onnx"
-IMGS = sorted(glob.glob("/sp/images/*.jpg"))
+MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx")
+IMGS = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))
 NIMG = int(os.environ.get("NIMG", "3"))
 BLK = 256  # m=64 * 4 rows
 
@@ -82,8 +83,8 @@ class FM:
 USED = collections.Counter()
 ERR = {}
 SILU_MODE = os.environ.get("SILU", "exact")   # "npu": x * sigma_table[bf16(x/2)] measured on NPU1 (getTanhBf16 path)
-_T = np.load("/sp/silu_sigtable.npy") if SILU_MODE == "npu" else None
-_H = np.load("/sp/silu_sigtable_have.npy") if SILU_MODE == "npu" else None
+_T = np.load(os.path.join(_HERE, "silu_sigtable.npy")) if SILU_MODE == "npu" else None
+_H = np.load(os.path.join(_HERE, "silu_sigtable_have.npy")) if SILU_MODE == "npu" else None
 
 
 def silu_fn(a):
@@ -508,7 +509,7 @@ def main():
     print(f"TOTAL reference detections {tot['found']}, matched {tot['match']}; IoU mean {iou_a.mean():.3f} min {iou_a.min():.3f} p10 {np.percentile(iou_a,10):.3f}; |score delta| mean {ds_a.mean():.3f} max {ds_a.max():.3f}")
     import json
     tab = {"arena_elements": int(REGIONS["_next"]["v"]), "arena_bytes_bf16": int(REGIONS["_next"]["v"]) * 2, "tensors": TABLE[:len(TABLE) // NIMG]}
-    json.dump(tab, open("/sp/alloc_table.json", "w"))
+    json.dump(tab, open(os.path.join(_HERE, "alloc_table.json"), "w"))
     print(f"allocation table: {len(tab['tensors'])} tensors, arena {tab['arena_elements']/1e6:.1f} M elements ({tab['arena_bytes_bf16']/1e6:.1f} MB as bf16); copy fallbacks: {dict(COPIES)}")
     print(f"drains past the pixel pitch: {len(OVERFLOW)} tensors; clobbered already-written slots: {sum(VIOL.values())} {list(VIOL)[:3]}; regions with pitch slack: {sum(1 for r,v in REGIONS.items() if r != '_next' and v['P'] > up32(v['Ctot']))}")
     for k_, v_ in list(OVERFLOW.items())[:6]: print("   overflow:", k_)

@@ -18,11 +18,11 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
-sys.path.insert(0, "/sp/detector")
+sys.path.insert(0, os.environ.get("DETECTOR_DIR", "."))   # the apple-silicon-detector `detector/` directory (model_util), research script only
 from model_util import post_process_yolo  # noqa: E402
 
-MODEL = "/sp/model-yolov9s/yolov9-s-v22-best_320.onnx"
-IMGS = sorted(glob.glob("/sp/images/*.jpg"))
+MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx")
+IMGS = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))
 N_CAL = int(os.environ.get("N_CAL", "6"))
 PCT = float(os.environ.get("PCT", "99.99"))
 

@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # usage (inside the dev container): build_segments.sh   -> streams/seg<a>_<b>.bin for every NPU segment of the whole-model plan, one shared xclbin streams/xseg.xclbin
-. /work/venv/bin/activate
-cd /work/forkbuild
-export FORK=/fork/tools/xdna1
-[ -f plan_args.txt ] || python3 $FORK/plan_model.py /model/yolov9-s-v22-best_320.onnx > plan_args.txt
+REPO=${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}
+FORK=$REPO/tools/xdna1
+VENV=${VENV:-/work/venv}; WORK=${WORK:-/work}; MODELS=${MODELS:-/models}; MODEL_NAME=${MODEL_NAME:-yolov9-s-v22-best_320}
+MODEL_FILE=$MODELS/$MODEL_NAME.onnx
+. "$VENV/bin/activate"
+mkdir -p "$WORK/run" && cd "$WORK/run"
+export FORK MODEL_FILE
+[ -f plan_args.txt ] || python3 $FORK/plan_model.py $MODEL_FILE > plan_args.txt
 read -r LAYERS AE WE CE SINK < plan_args.txt
 SEGS=$(python3 - <<PY
 import sys, onnx
 sys.path.insert(0, "$FORK")
 import plan_model
 from onnx import shape_inference
-P = plan_model.build(shape_inference.infer_shapes(onnx.load("/model/yolov9-s-v22-best_320.onnx")), 128)
+P = plan_model.build(shape_inference.infer_shapes(onnx.load(os.environ["MODEL_FILE"])), 128)
 print(" ".join(f"{a}:{b}" for a, b in P.segments))
 PY
 )

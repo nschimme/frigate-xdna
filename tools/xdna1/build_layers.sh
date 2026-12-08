@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # usage: build_layers.sh "i,j,k"   (inside the container)
-. /work/venv/bin/activate
-cd /work/forkbuild
-export FORK=/fork/tools/xdna1
-[ -f plan_args.txt ] || python3 $FORK/plan_model.py /model/yolov9-s-v22-best_320.onnx > plan_args.txt
+REPO=${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}
+FORK=$REPO/tools/xdna1
+VENV=${VENV:-/work/venv}; WORK=${WORK:-/work}; MODELS=${MODELS:-/models}; MODEL_NAME=${MODEL_NAME:-yolov9-s-v22-best_320}
+MODEL_FILE=$MODELS/$MODEL_NAME.onnx
+. "$VENV/bin/activate"
+mkdir -p "$WORK/run" && cd "$WORK/run"
+export FORK MODEL_FILE
+[ -f plan_args.txt ] || python3 $FORK/plan_model.py $MODEL_FILE > plan_args.txt
 mkdir -p streams
 build() {
   i=$1; read -r LAYERS AE WE CE SINK < plan_args.txt
