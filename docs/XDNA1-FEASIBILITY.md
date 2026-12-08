@@ -76,21 +76,29 @@ DFL conv stay float. Calibration: 6 COCO val images; evaluation: 6 *different* i
 against the fp32 model's own detections (score >= 0.6, same class, IoU > 0.5), **not ground truth**.
 Only 12 reference detections, so treat as a go/no-go signal, not an accuracy figure.
 
-| weights | activations | matched / 12 |
-|---|---|---|
-| per-tensor pow2 int8 (shift-only requant) | int8 pow2 | **0** |
-| per-channel int8 | int8 (pow2 or float scale; 99.99/99.9/99.5/99 percentile clip) | **3 / 2 / 0** |
-| per-channel int8 | float (unquantized) | 12 |
-| bf16 | bf16 | **12** (mean score error 0.0000) |
-| per-channel int8 | bf16 | 12 |
+Metric (revised): for each of the 12 reference detections (score >= 0.6) the best same-class IoU and
+score delta among test detections with score >= 0.3. This avoids threshold-flip artifacts.
 
+| weights | activations | model input | refs with IoU>0.5 | mean IoU | mean/max abs score delta |
+|---|---|---|---|---|---|
+| per-channel int8 | float | float / signed 7-bit / uint8 1/255 | 12/12 | 0.988 | 0.009 / 0.021 |
+| per-channel int8 | int8, float scale | float | **6/12** | 0.490 | 0.544 / 1.000 |
+| per-channel int8 | int8, float scale | uint8 1/255 | 6/12 | 0.486 | 0.558 |
+| per-channel int8 | int8, pow2 scale | uint8 1/255 | 5/12 | 0.406 | 0.586 |
+| bf16 | bf16 | float / signed 7-bit / uint8 | 12/12 | **0.997** | 0.002 / 0.008 |
+
+- An earlier version of this table was confounded: the failing int8 runs also quantized the model
+  input to signed 2^-7 (7 bits). The ablation above shows input quantization has no effect, so the
+  int8-activation loss is real, though less severe than first reported (6/12, not 3/12).
 - Per-channel int8 *weights* are fine; the loss comes from int8 *activations*: no single tensor is
-  responsible (median single-point box error 0.009 px, summing to ~6 px over ~320 points), and
-  tighter clipping makes it worse. This reproduces dbro's "zero detections" finding for plain int8.
+  responsible (median single-point box error 0.009 px, summing to ~6 px over ~320 points).
+  Per-tensor activation scales with simple percentile calibration are not enough; per-channel
+  activation scales, mixed precision (keep sensitive layers in bf16), or QAT/ReLU6 retraining might
+  recover int8, which would be a later optimization (int8 is AIE2's densest mode and halves bytes).
 - The AIE2 library kernels are also unsigned-output ReLU style: `conv2dk3_i8` computes
   `(sum + (1 << (scale-1))) >> scale` and clamps to [0, 255], so SiLU's negative values would need a
   signed-output kernel variant, and the only SiLU kernel in `aie_kernels/activation/` is bf16/tanh-based.
-- Conclusion: **use bf16 for activations and weights** (or retrain/QAT with ReLU6, out of scope).
+- Conclusion: **start with bf16 for activations and weights** (SiLU kernel exists, no calibration machinery).
   Not bit-exact; ORT rounds half-to-even and accumulates in fp32, close to AIE2 bf16 MACs with fp32
   accumulation, but a bit-exact golden model is still to be written.
 

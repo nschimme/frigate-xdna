@@ -118,10 +118,12 @@ def build(m, scales, convs, weight_mode, act_bf16=False):
     return m2
 
 
-def add_input_q(m2, in_name="images", s=2.0**-7):
+def add_input_q(m2, in_name="images", s=2.0**-7, unsigned=False):
     g = m2.graph
+    if unsigned:
+        s = 1.0 / 255.0
     s_t = numpy_helper.from_array(np.array(s, np.float32), "in_s")
-    z_t = numpy_helper.from_array(np.array(0, np.int8), "in_z")
+    z_t = numpy_helper.from_array(np.array(0, np.uint8 if unsigned else np.int8), "in_z")
     g.initializer.extend([s_t, z_t])
     for n in g.node:
         for k, i in enumerate(n.input):
@@ -147,6 +149,21 @@ def iou(a, b):
     i = max(0, y2 - y1) * max(0, x2 - x1)
     u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
     return i / u if u > 0 else 0
+
+
+def match_stats(ref, test_low):
+    """For each reference detection, best same-class IoU and score delta among test detections (>=0.3)."""
+    ious, ds = [], []
+    for c, sc, b in ref:
+        best, bs = 0.0, None
+        for c2, s2, b2 in test_low:
+            if c2 == c:
+                v = iou(b, b2)
+                if v > best:
+                    best, bs = v, s2
+        ious.append(best)
+        ds.append(abs(sc - bs) if bs is not None else 1.0)
+    return ious, ds
 
 
 def compare(ref, test):
@@ -192,8 +209,12 @@ def main():
     for thr in (0.6,):
         n_ref = sum(len(dets(ref_out[p], thr)) for p in ev)
         print(f"fp32 reference detections >= {thr} on eval set: {n_ref}")
-    configs = [("pc_float", "float"), ("bf16", "bf16"), ("pc_float", "bf16")]
-    for wmode, amode in configs:
+    # (weights, activations, input) ; input: None=float, "i8_7bit"=signed 2^-7, "u8"=uint8 at 1/255
+    configs = [("pc_float", None, None), ("pc_float", None, "i8_7bit"), ("pc_float", None, "u8"),
+               ("pc_float", "float", None), ("pc_float", "float", "u8"), ("pc_float", "float", "i8_7bit"),
+               ("pc_float", "pow2", "u8"),
+               ("bf16", "bf16", None), ("bf16", "bf16", "i8_7bit"), ("bf16", "bf16", "u8")]
+    for wmode, amode, inmode in configs:
         scales = {}
         if amode == "bf16":
             scales = {t: 1.0 for t in pts}
@@ -201,21 +222,20 @@ def main():
             for t in pts:
                 scales[t] = pow2_scale(mx[t]) if amode == "pow2" else float(max(mx[t], 1e-8) / 127.0)
         mm = build(m, scales, convs if wmode else [], wmode or "pc_float", act_bf16=(amode == "bf16"))
-        mq = add_input_q(mm) if amode in ("pow2", "float") else mm
-        sess = ort.InferenceSession(mq.SerializeToString(), so, providers=["CPUExecutionProvider"])
-        tot = dict(tp=0, fp=0, fn=0)
-        merr = []
+        if inmode == "i8_7bit":
+            mm = add_input_q(mm)
+        elif inmode == "u8":
+            mm = add_input_q(mm, unsigned=True)
+        sess = ort.InferenceSession(mm.SerializeToString(), so, providers=["CPUExecutionProvider"])
+        ious, ds = [], []
         for p in ev:
             q = sess.run(None, {"images": load(p)})[0]
-            r = ref_out[p]
-            merr.append(float(np.abs(q[:, 4:, :] - r[:, 4:, :]).mean()))
-            tp, fp, fn = compare(dets(r, 0.6), dets(q, 0.6))
-            tot["tp"] += tp
-            tot["fp"] += fp
-            tot["fn"] += fn
-        rec = tot["tp"] / max(tot["tp"] + tot["fn"], 1)
-        print(f"weights={str(wmode):8s} acts={str(amode):5s}: matched={tot['tp']:3d} missed={tot['fn']:3d} extra={tot['fp']:3d} "
-              f"recall={rec:.2f} mean|dscore|={np.mean(merr):.4f}")
+            i_, d_ = match_stats(dets(ref_out[p], 0.6), dets(q, 0.3))
+            ious += i_
+            ds += d_
+        ious, ds = np.array(ious), np.array(ds)
+        print(f"w={str(wmode):8s} a={str(amode):5s} in={str(inmode):8s}: refs={len(ious)} IoU>0.5: {int((ious>0.5).sum()):2d}  "
+              f"mean IoU {ious.mean():.3f}  min IoU {ious.min():.3f}  mean|dscore| {ds.mean():.3f}  max|dscore| {ds.max():.3f}")
 
 
 if __name__ == "__main__":
