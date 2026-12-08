@@ -649,15 +649,31 @@ through the map without a sync gave 0 mismatches in 120 checks, but both syncs a
 ### CPU accounting restated (per frame, not one percentage)
 Measured: 11 dispatches + 10 host copies in Python = 2.03 ms CPU (0.71 ms dispatches at ~65 us each, 1.32 ms copies + syncs + numpy overhead). Not yet measured natively: input conversion into parity planes (numpy took 2.5 ms;
 native C++ for 307k elements is expected to be a few hundred us), head decode (0.16 ms in numpy), ZMQ handling. A realistic native total is ~1.5-3 ms of CPU per frame, against ~47 ms of CPU per frame for the
-model on one CPU thread (about 15-30x less CPU) and ~15 ms+ of CPU-thread time with 4 threads: that is the real measure of "freeing CPU". As a share of one core that is 2.5-6% at 20-30 fps and <2% at Frigate-typical
+model on one CPU thread (about 15-30x less CPU) and ~60 ms of CPU-thread time with 4 threads (15.4 ms wall x 4): that is the real measure of "freeing CPU". As a share of one core that is 2.5-6% at 20-30 fps and <2% at Frigate-typical
 5-10 fps. The earlier single assumed gate (>= 30 fps at < 5% of a core) is therefore borderline at 30 fps and comfortably met at lower frame rates; report CPU-ms per frame and the fps range, not one number.
 
+### 3x3 readers of channel slots: a 4-D walk, no extra fills and no drain-twice (`kernels/conv3x3_pitch.py`, `bench_pitch.py`)
+The earlier concern (a 3x3 reader of a slot at pixel pitch P != Cin loses "3*Cin contiguous", needing 9 fills or a second drain) is solved by making dx its own outer dimension: for each dy, one fill
+with sizes `(3, Cin/32, m, 32)` and strides `(P, 32, P, 1)` from element offset `base + P*(O - 2 + (dy-1)*Wp + blk*m) + c0`. It emits [dx][channel chunk][row][col] order, matching weights packed
+[dy][dx][c], keeps 3 fills per row block, and passes `device.dma_bd_fits` for the shim. Also found: `_rebase` kept the *dense* strides of `tile_matrices` (row stride N for C), which is silently wrong
+for any pitch != N (the dense C tap printed stride 128 where the pitch-256 region needs 256), so C drains and A walks are now built explicitly from (region base, pitch, channel offset).
+Hardware (m=128, 4 A shims): layer 0 drains into **channels [128, 256) of a pitch-256 region**, layer 1 reads it with the 4-D walk: layer errors 3.9e-3 / 1.9e-3 (identical to the pitch-128 pair),
+0 non-zero border/garbage/spill values and **no stray writes in the other 128 channels**, 100 runs 0 mismatches, 20 changing-input runs worst 4.4e-3, **666 us/layer** (vs 677 us dense), `xrt-smi` healthy.
+Consequence for residual Adds: the 43 slot readers need no workaround, so the Add-as-slots plan costs only the duplicated weight rows (+14.9% conv MACs) plus a pitch rule for the padded drains.
+
+### One xclbin for dissimilar segments (`kernels/unified_gen.py`, `axlf_diff.py`)
+`unified_gen.py` is a generator whose layer table lives only in the runtime sequence: per layer `kind (t = 3x3 taps, p = 1x1) : H : Cin : N : mode : in_buf : in_base : in_P : in_c0 : out_base :
+out_P : out_c0 : weight_offset`, explicit region descriptors, 1x1 walks with an A repeat for R = N/128 n-passes, 3x3 layers require R = 1 (2 stride-2 layers need splitting); the core is
+`barrier -> RTPs -> tiles` with no layer loop and no table-dependent parameter. Compiled three variants from one full table [3x3 40x40x128->128, 1x1 20x20 128->256 (R = 2)]: segment 0 only, segment 1
+only, both. All three xclbins are **200,431 bytes**; mapping every differing byte to the axlf section table (`topology_main` 88 B, `partition_main` 194,392 B at 0x338, four small metadata
+sections): 66-67 bytes differ, 50-51 in the header / trailing identity fields (unique id, timestamp, uuid) and **16 bytes inside `partition_main` at 0x2fa30..0x2fa3f**, the same
+timestamp-derived pattern as the header id. So a PDI / core-ELF difference does not exist: one xclbin and one hw_context serve any segmenting (hardware correctness of dissimilar segments is part of the layer-by-layer harness below).
+
 ### Remaining
-1. Segmented executor around one GEMM xclbin: ~11 dispatches per frame (one instruction stream per segment), host strided copies (plane splits, re-layouts, resizes) through the mapped buffer, verified end to end on
-   a real stride-2 layer pair; optionally reduce copy points (pitch halving at each stride-2 so the output lands in the next level's layout, 6 copy points instead of 10, at the cost of extra rows on big levels).
-2. Residual Add: pitch rule for slot widths (multiples of 32 or ordering), drain-twice for the 43 tensors feeding both a slot and a 3x3 reader, emulator update, then BD/channel check with the extra C drain.
-3. rn > 1 test: a 1x1 producer with N=256 reading a padded map feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
-4. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair against the emulator's golden tensors; slotted narrow producer into a 3x3 slot reader (`/m/model.2`); 48-channel layer.
-5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table as segmented dispatches (timing only), then a numerically verified end-to-end frame against the emulator.
-6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes); a runnable sidecar around it
-   (the frigate-xdna manager already provides the Frigate-facing protocol, cache and tests; the XDNA1 worker and compile backend are what remain to build). `a_shims = 2` and the in-dispatch copy fifo are shelved.
+1. Layer-by-layer bring-up harness on real layers (replaces the bespoke tests): emulator layout = hardware layout (BLK = 512, slot widths rounded up to 32 or ordered, Add slots with the 4-D walk,
+   stride-2 parity planes and re-layouts as host copies, per-region pitch), emit `alloc_table.json`, one instruction stream per layer; before each layer read the device's input regions, compute the
+   layer's reference with the emulator op on those inputs, compare the output region and its zero borders; this exercises rn > 1, slots, 48-channel layers, stride-2, pools, concat drains where they
+   occur and localizes the first failure. Then merge into ~11 segments, time the frame, and generate those instruction streams with `unified_gen.py`.
+2. Native input conversion timed with a small C program (largest unmeasured CPU item); native executor: dispatches, host copies, head decode.
+3. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; a runnable sidecar around it (frigate-xdna manager provides the Frigate-facing protocol,
+   cache and tests; the XDNA1 worker and compile backend remain to build). `a_shims = 2` and the in-dispatch copy fifo are shelved.
