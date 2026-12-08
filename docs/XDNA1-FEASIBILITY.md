@@ -33,20 +33,47 @@ Input `images` [1,3,320,320] f32; output `output` [1,22,2100].
 | B, 140 queued (per run) | 604 us |
 | A/B alternation, two resident contexts | 217 us (run 1) / 675 us (run 2): **inconsistent, needs a controlled test** |
 
-Fitting t = overhead + c*work to A and B: fixed synchronous overhead ~157 us/dispatch, compute
-~35 us per 4.2 MMAC, i.e. ~110-120 GMAC/s (~0.22 TOPS) for this example design. Queuing dependent runs
-hides host round-trip latency but not all of the device-side cost (~40-65 us/dispatch).
-Caveat: single example kernels; core/column usage of `conv2d` not checked.
+Fitting t = overhead + c*work to A and B gives ~157 us fixed synchronous overhead per dispatch.
+**The ~110-120 GMAC/s figure is NOT a model estimate:** `conv2d` is a single-core 1x1 design
+(one `Worker`), 1x1 convs have low arithmetic intensity, and B has ~10x the bytes of A, so the fit
+cannot separate compute from DMA/bandwidth limits. 81 of the model's 140 convs are 3x3 (about 9x
+more work per byte).
 
-## Implication
-Layer-by-layer with one dispatch per layer: ~140 x 157 us = 22 ms synchronous, or ~7-9 ms of pure
-overhead even when queued, against an 11.7 ms 8-thread CPU median. **Not viable on its own;
-fusion into few dispatches (and multi-core/column designs) is required from the start.**
-At this example's ~0.11 TMAC/s the whole model would need ~25 ms of compute, so kernel design
-(parallelism across the array) matters more than dispatch count alone. The NPU's main win is
-likely CPU offload, not latency, unless a well-parallelized design is reached.
+## Multi-core designs (the realistic throughput)
+Workload sizes computed from the example sources (default 32x32 shapes):
+- `ml/bottleneck` (4 workers, one column): 1x1 256->64, 3x3 64->64, 1x1 64->256 = 69,632 MAC/px
+  = 71.3 MMAC/frame, 699 us per dispatch => ~102 GMAC/s end to end.
+- `ml/resnet/layers_conv2_x` (3 bottleneck blocks across columns), PASS on NPU1. Harness reports
+  NPU time 316 us (median 312), dispatch overhead 163 us (median 141). With ResNet-50 conv2_x
+  shapes (from the example's weight-size definitions) that is ~218 MMAC => **~690 GMAC/s (~1.4 TOPS
+  int8)** of kernel time, ~6x the single-core example. At that rate the 2.9 GMAC model is ~4 ms of
+  pure NPU time; a real design will land lower (SiLU, requant, 3x3 s2, concat/slice, DMA).
+
+## Host CPU cost while the NPU works (same benchmark, `time.process_time`)
+| case | process CPU per dispatch |
+|---|---|
+| B (600 us kernels), synchronous | ~60 us (8% of one core) |
+| B, queued | ~92 us (15% of one core) |
+| A (100-195 us kernels), synchronous | ~36 us (18% of one core) |
+| A, queued | ~67 us (58% of one core) |
+
+Roughly 35-90 us of host CPU per dispatch regardless of kernel length; queuing lowers wall time but
+does not lower CPU time. 140 dispatches/frame => ~5-12 ms of CPU per frame, versus ~47 ms of CPU
+time for the model on one CPU thread (the 8-thread run uses more total CPU time for 11.7 ms wall).
+So even a naive layer-by-layer design offloads several-fold, and fusion reduces it further.
+
+## Implication (goal: free CPU/GPU for heavier models; latency is secondary)
+- Gate = NPU sustains Frigate's frame rate for this model at a small fraction of a core, with
+  detections matching the CPU reference. Not "beats 11.7 ms".
+- Layer-by-layer *with one host dispatch per layer* is expensive in CPU time (see above) and 22 ms
+  synchronous wall time; **fusing into few dispatches is still the target**, and multi-column
+  designs make the compute side plausible.
+- Whether a single dispatch can sequence many layers/configs: `basic/reconfiguration` demonstrates
+  full-ELF dispatches that reconfigure and run several designs from one host submission, but its lit
+  test requires **NPU2**; NPU1 support is unverified.
 
 ## Open
-- Controlled test for context-switch cost (alternating resident designs).
-- Cores/columns used by the example designs; achievable parallel throughput on NPU1.
+- NPU1 support for full-ELF multi-configuration dispatch (the `reconfiguration` modes).
+- Controlled test for context-switch cost (A/B alternation was inconsistent: 217 us vs 675 us).
 - Per-channel requantization and int8 SiLU on AIE2 (OGX research is a reference, not a dependency).
+- A fused YOLOv9-s block (3x3 conv + SiLU + requant) vs the CPU reference.

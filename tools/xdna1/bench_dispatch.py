@@ -50,3 +50,14 @@ print("B relaunch, no host sync :", stats(timeit(lambda: run(B))))
 for K in (1, 16, 140):
     ts = [burst(B, K) for _ in range(20)]
     print(f"B burst K={K:3d} per-run: " + stats(ts))
+
+# --- CPU cost while the NPU works: process CPU time vs wall time
+def cpu_wall(fn, label):
+    c0, w0 = time.process_time(), time.perf_counter()
+    fn()
+    c1, w1 = time.process_time(), time.perf_counter()
+    print(f"{label}: wall {1e3*(w1-w0):8.1f} ms, process CPU {1e3*(c1-c0):8.1f} ms  ({100*(c1-c0)/(w1-w0):5.1f}% of one core)")
+cpu_wall(lambda: [run(B) for _ in range(500)], "B 500 sync relaunches ")
+cpu_wall(lambda: burst(B, 500),                 "B 500 queued, wait end")
+cpu_wall(lambda: [run(A) for _ in range(2000)], "A 2000 sync relaunches")
+cpu_wall(lambda: burst(A, 2000),                "A 2000 queued, wait end")
