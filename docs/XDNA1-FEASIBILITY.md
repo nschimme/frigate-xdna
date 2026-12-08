@@ -360,3 +360,26 @@ accumulator tile, an in-place epilogue (separate in/out f32 buffers would not fi
 fifo, and a border-mask step. L1 at m=128, k=n=32: A 2x8 KB + B 2x2 KB + f32 C 16 KB + bf16 out 2x8 KB = 52 KB of the
 64 KB (plus ~3.3 KB stack and tables); a second f32 buffer would exceed it. If it does not fit once built, the floor is
 the m=64 result (25 ms), not 20 ms. Neither configuration is built yet, so the ~20 ms figure remains a GEMM-only floor.
+
+## 3x3 convolution via a padded-width tap walk (prototype, `tools/xdna1/kernels/conv3x3_proto.py`, `bench_conv3x3.py`)
+Design (replaces the earlier "padding on the memtile" idea, which cannot zero left/right borders when a row block
+starts mid-row): each feature map is stored zero-bordered as (H+2) x Wp x C, Wp = W+2, with one leading guard pixel and a
+trailing guard of M_pad - H*Wp + 2 pixels. Outputs are computed over H rows x all Wp columns (M = H*Wp rounded to the
+row block); every tap is one flat offset, so for output row r and slab dy the A operand is the 3*Cin contiguous elements
+starting at pixel r + dy*Wp - 1. Per row block of m pixels the shim issues **three fills (one per dy)**, each
+`sizes (3*Cin/k, m, k) strides (k, Cin, 1)` from element offset `Cin*(blk*m + dy*Wp)`; weights are packed
+`[dy, dx, Cin, Cout]` = (9*Cin) x Cout row-major, so the usual B walk applies. Outputs at columns 0 and Wp-1 and past
+H*Wp are garbage (masked later in the epilogue; excluded in this check).
+- `_checked()` now builds every flat-buffer tap and asserts `0 <= lowest and highest element < buffer size` (the
+  unvalidated `_raw` path could otherwise let the DMA read outside the buffer).
+- Hardware limit found: a shim tile has **16 simultaneously active BDs**; three A fills per block at pipeline depth 4
+  exceeded it (aiecc error), so tap layers use depth 3. Zero aiecc warnings.
+- Layer 40x40, Cin=Cout=128 (K=1152, M_pad=1792, m=64, bf16 -> bf16): **all 1600 valid output pixels match a float64 CPU
+  conv of the bf16-rounded inputs, including image-edge pixels** (max rel err 2.1e-2 overall, 1.1e-2 at the edges only;
+  same order as the plain bf16 GEMM at K=1152 because of bf16 accumulation, so no walk error).
+- Cost vs the plain K=9*Cin GEMM at the same M, same session: tap walk **534-565 us** and 26.0 KB of instructions vs GEMM
+  proxy **460 us** and 14.9 KB. So ~+16-20% time and +75% instruction bytes per 3x3 layer (part of it is depth 3 vs 4).
+  With 81 of 139 convs being 3x3 this suggests the GEMM-shaped totals (20 ms m=128, 25 ms m=64) grow by roughly 10-15%
+  before the epilogue; the instruction stream would be ~1.1-1.4 MB at m=64.
+- Not done: stride-2 and Cin=48 (needs the zero-padded weight slab), layer chaining with taps from the ACT arena, the
+  border mask + SiLU epilogue, fp32 accumulation, and the layer-0 Cin=4 stride-2 walk.
