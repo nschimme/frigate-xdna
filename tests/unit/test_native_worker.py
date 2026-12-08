@@ -50,6 +50,23 @@ class TestNativeWorker(unittest.TestCase):
             w.retire()
         self.assertFalse(w.loaded)
 
+    def test_late_reply_is_never_delivered_to_the_next_request(self):
+        # A request that times out keeps the worker (one slow request is not
+        # a device fault). Its late RESULT must not answer the next request.
+        w = spawn("--sleep-once", "0.6", "--frame", "rid")
+        try:
+            w.load("/tmp/x.rai", 1, "srv", 3)
+            with self.assertRaises(WorkerError) as ctx:
+                w.infer(b"\x00" * 48, [1, 3, 2, 2], 1, timeout_s=0.2)
+            self.assertEqual(ctx.exception.code, "TIMEOUT")
+            late_id = 2  # LOAD was request 1, the slow INFER request 2
+            out = w.infer(b"\x00" * 48, [1, 3, 2, 2], 1, timeout_s=10.0)
+            self.assertNotEqual(out, bytes([late_id]) * RESULT_BYTES,
+                                "the late reply answered the next request")
+            self.assertEqual(out, bytes([late_id + 1]) * RESULT_BYTES)
+        finally:
+            w.retire()
+
     def test_load_refused(self):
         w = spawn("--fail", "load")
         try:

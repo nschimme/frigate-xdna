@@ -17,7 +17,8 @@ imgs = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg
 ctx = zmq.Context(); sock = ctx.socket(zmq.REQ); sock.setsockopt(zmq.RCVTIMEO, 60000); sock.setsockopt(zmq.LINGER, 0); sock.connect(endpoint)
 name = os.path.basename(model_path); data = open(model_path, "rb").read()
 sock.send_json({"model_request": True, "model_name": name}); r = json.loads(sock.recv()); print("model_request ->", r)
-sock.send_multipart([json.dumps({"model_data": True, "model_name": name}).encode(), data]); r = json.loads(sock.recv()); print("model_data    ->", r)
+t_hs = time.perf_counter(); sock.send_multipart([json.dumps({"model_data": True, "model_name": name}).encode(), data]); r = json.loads(sock.recv())
+print(f"model_data    -> {r}  (handshake {(time.perf_counter() - t_hs) * 1e3:.0f} ms)")
 if not (r.get("model_saved") and r.get("model_loaded")):
     print("model not loaded:", r); sys.exit(3)
 def load(p): return np.ascontiguousarray((cv2.resize(cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB), (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None])
@@ -28,16 +29,18 @@ prof = RawYoloProfile(layout="cxcywh", coordinate_units="pixels", class_count=18
 def iou(a, b):
     y1, x1, y2, x2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]); i = max(0, y2 - y1) * max(0, x2 - x1)
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-9)
-lat, refs, matched, zero = [], 0, 0, 0
+lat, refs, matched, zero, nodetector = [], 0, 0, 0, 0
 for p in imgs:
     x = load(p); hdr = {"shape": [1, 3, 320, 320], "dtype": "float32", "model_type": "yologeneric"}
     t0 = time.perf_counter(); sock.send_multipart([json.dumps(hdr).encode(), x.tobytes()]); out = sock.recv(); lat.append(time.perf_counter() - t0)
     det = np.frombuffer(out, dtype="<f4").reshape(20, 6)
-    if not det.any(): zero += 1
     want = decode_yolo_raw(ref.run(None, {"images": x})[0][0].astype(np.float64), prof, (320.0, 320.0))
+    if not det.any():
+        zero += 1
+        if want[:, 1].max() > 0: nodetector += 1     # ORT sees something at the manager's own 0.25 threshold, yet the reply is a zero frame: not "no objects"
     for rw in want[want[:, 1] >= 0.6]:
         refs += 1; c = [iou(rw[2:6], o[2:6]) for o in det if o[1] > 0 and o[0] == rw[0]]
         matched += bool(c) and max(c) > 0.5
 lat = np.array(lat) * 1e3
-print(f"{len(imgs)} frames over zmq: {matched}/{refs} reference detections matched; all-zero replies: {zero}; round trip p50 {np.median(lat[3:]):.1f} ms p99 {np.percentile(lat[3:], 99):.1f} ms (first 3 excluded)")
-print("RESULT:", "PASS" if matched == refs and refs > 0 and zero < len(imgs) else "FAIL")
+print(f"{len(imgs)} frames over zmq: {matched}/{refs} reference detections matched; all-zero replies: {zero} (of which wrongly zero, ORT sees objects >= 0.25: {nodetector}); round trip p50 {np.median(lat[3:]):.1f} ms p99 {np.percentile(lat[3:], 99):.1f} ms (first 3 excluded)")
+print("RESULT:", "PASS" if matched == refs and refs > 0 and nodetector == 0 and zero < len(imgs) else "FAIL")

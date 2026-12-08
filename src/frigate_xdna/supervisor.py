@@ -1320,6 +1320,15 @@ class Supervisor:
         child retires only after the new one LOADs clean. Any failure
         inhibits (explicit recover) and never respawns: no autoloop."""
         with self._worker_lock:
+            if (self.xdna1 is not None and self._worker is not None
+                    and self._worker_compile_key == compile_key
+                    and self._worker.alive()
+                    and getattr(self._worker, "loaded", False)
+                    and not self.registry.get_state("inhibition")):
+                # Already serving this exact artifact: on XDNA1 a swap means
+                # retire + spawn + LOAD on the only NPU context, so
+                # re-activating the live key is a no-op.
+                return True
             try:
                 spec = self._inspect_activation(compile_key)
             except FxdnaError as e:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 import os
 import subprocess
+import time
 
 from . import ipc
 
@@ -45,6 +46,7 @@ class NativeWorker:
         self._generation = generation
         self._requests = itertools.count(1)
         self.loaded = False
+        self.stale_discarded = 0  # late replies dropped (see _exchange)
 
     @classmethod
     def spawn(cls, worker_bin: str, lib_dirs: list[str],
@@ -89,7 +91,16 @@ class NativeWorker:
             raise WorkerError("WORKER_DEAD", "worker child exited")
         try:
             ipc.send_message(self._sock, header, payload)
-            return ipc.recv_message(self._sock, timeout=timeout_s)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                rep, out = ipc.recv_message(
+                    self._sock,
+                    timeout=max(deadline - time.monotonic(), 0.001))
+                if rep.get("request_id") == header.get("request_id"):
+                    return rep, out
+                # A reply to an earlier request that timed out (the worker
+                # was kept): never deliver it as this request's answer.
+                self.stale_discarded += 1
         except TimeoutError as e:
             # A bounded receive that expired is a timeout, not an IO
             # fault: the worker may still be healthy and must not be

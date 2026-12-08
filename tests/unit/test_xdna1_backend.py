@@ -158,6 +158,45 @@ class TestSupervisorSelection(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_reactivating_the_live_artifact_is_a_noop_on_xdna1(self):
+        from frigate_xdna.config import load_config
+        from frigate_xdna.supervisor import Supervisor
+
+        class LiveWorker:
+            loaded = True
+            generation = 1
+
+            def alive(self):
+                return True
+
+        tools = _tools_dir()
+        env = {
+            "FXDNA_BACKEND": "xdna1",
+            "FXDNA_XDNA1_TOOLS": tools,
+            "FXDNA_XDNA1_PYTHON": sys.executable,
+        }
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            sup = Supervisor(load_config({}), data_dir=tempfile.mkdtemp())
+            try:
+                w = LiveWorker()
+                sup._worker, sup._worker_compile_key = w, "k" * 64
+                self.assertTrue(sup.activate_worker("k" * 64))
+                self.assertIs(sup._worker, w)  # no retire, no respawn
+                # a different key goes through the normal path (and is refused
+                # here because no such artifact exists)
+                self.assertFalse(sup.activate_worker("z" * 64))
+            finally:
+                sup._worker = None
+                sup.stop()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_default_backend_keeps_the_vendor_identity(self):
         from frigate_xdna import supervisor as sv
         from frigate_xdna.config import load_config
