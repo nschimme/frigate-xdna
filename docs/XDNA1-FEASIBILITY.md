@@ -617,11 +617,25 @@ GEMM-shaped table with ~+23% on the 81 3x3 layers (roughly three quarters of the
 layers' consumers), plus ~1.4 ms of stride-2 copies (if they run in-dispatch at 3.2 GB/s) and the layer-0 host path: **on the order of 30 ms per frame (~33 fps)** if the copy strategy does not
 cost more than that. Still unmeasured as one dispatch: everything above together on the real table.
 
+### Copy strategy measured: segmented dispatches (`copy_design.py`, `bench_segmented.py`, `bench_switch.py`, `bench_hostcopy.py`)
+**Separate copy xclbin: ruled out.** Creating the copy design's hw_context while the GEMM context is live fails (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX ... err=-19 No such device`): the 4-column GEMM
+design leaves no free column, so designs cannot coexist. Switching means dropping one context and creating the other: hw_context + kernel creation 0.7 ms (GEMM) / 0.4 ms (copy), but the first
+dispatch after the switch costs **3.10 ms vs ~1.3 ms steady** for the GEMM design (+0.12 ms for the copy design); with ~10 copy points per frame (20 switches) that is roughly 30 ms of switching
+overhead per frame, i.e. a whole frame. **Same-context segmentation with host-side copies: viable.** Through `bo.map()` (mapped buffer), a 0.83 MB strided copy takes 0.031 ms (plane split) / 0.017 ms
+(re-layout), ~27 GB/s. Frame-shaped pattern on the tap pair's design (11 same-context GEMM dispatches, 10 host copies between them, `sync` of the touched ranges, 30 frames):
+11 segments back to back **12.52 ms wall / 0.71 ms CPU**; with the 10 copies **13.75 ms / 2.03 ms CPU**, i.e. copies + syncs add **1.24 ms wall and 1.32 ms CPU per frame** (the syncs, not the
+memcpy, dominate: I synced 1.66 MB per copy where less would do). Dispatch cost ~65 us CPU each. At 30 fps that is ~6% of one core (2.03 ms), at 20 fps ~4%; narrower syncs should lower it.
+Compared with feeding A from 2 shims (+43% on tap layers, ~+10 ms per frame) the segmented plan costs ~+1.2 ms of copies plus per-segment fixed overhead (~0.13 ms x 11); it needs
+the NPU to be idle during each copy (copies depend on the producing layer, and the next layer on the copy).
+Not verified: numerical correctness of the copy-between-dispatch scheme on real layers (the benchmark times the pattern with random data), and cache coherence/visibility rules of `host_only` BOs
+beyond the sync calls used.
+
 ### Remaining
-1. Decide the stride-2 / resize copy strategy (options above), then measure it as a pipeline (host CPU per frame, context-switch cost if two xclbins).
+1. Build the segmented executor around one GEMM xclbin: ~11 dispatches per frame (rtp/table per segment), host strided copies (planes, re-layouts, resizes) through mapped BOs with minimal
+   syncs, verify end to end on a real stride-2 layer pair; measure CPU per frame at the real segment boundaries.
 2. Residual Add: pitch rule for slot widths (multiples of 32 or ordering), drain-twice for the 43 tensors feeding both a slot and a 3x3 reader, emulator update, then BD/channel check with the extra C drain.
 3. rn > 1 test: a 1x1 producer with N=256 reading a padded map (plain A walk rebased to pixel O-1) feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
 4. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair against the emulator's golden tensors; slotted narrow producer into a 3x3 slot reader (`/m/model.2`); 48-channel layer.
-5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table as one dispatch (timing only), then a numerically verified end-to-end frame against the emulator.
+5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table as segmented dispatches (timing only), then a numerically verified end-to-end frame against the emulator.
 6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes); a runnable sidecar around it
    (the frigate-xdna manager already provides the Frigate-facing protocol, cache and tests; the XDNA1 worker and compile backend are what remain to build).
