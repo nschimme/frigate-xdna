@@ -473,10 +473,37 @@ both drains and compute) and an assertion that each slot's right-hand neighbour 
 on narrow layers are the real cost (2.17x padded FLOPs earlier), i.e. the narrow-N mapping is back on the list.
 Also noted: splitting each plane/relayout copy across the 4 shim columns should cut the ~1.4 ms of stride-2 copies (not built).
 
+### Flat-addressed drains for every conv + pitch rule (emulator `DRAIN=tile`, default)
+The earlier pad model only padded slotted tensors (131 of 196 tensors own their region and were never padded or checked, and slotted
+overflow was clipped, not reproduced). The emulator now writes **every** conv output through a flat strided view of the 1-D arena:
+rows of `round_up(C, 32)` columns at the region's pixel pitch, so overflow lands where the DMA would put it, plus an invariant check
+that a padded drain never clobbers an already-written slot. **Pitch rule:** region pitch P = max(round_up(Ctot, 32), c0 + round_up(C, 32)
+over its slots); own regions use round_up(C, 32) (pad channels stay zero); bias is rounded to bf16 as on hardware. Result (fp32, 2 frames):
+0 drains past the pitch, 0 clobbered slots, every one of the 139 layers still within 9.6e-6 of ORT, detections matched; only 4 regions need
+slack (pitch 112 for Ctot 96: two 48-channel slots at /m/model.6 and /m/model.25) and their readers are a 1x1 conv and Concat only, no 3x3 or
+pool. Arena 33.9 MB as bf16 (vs 33.8 unpadded). This also removes the Cin=48 slab over-read: a 3x3 over a 48-channel own region reads
+3 pixels x 64 contiguous elements (pitch 64) with zero weight rows for the 16 pad channels (K = 9*64 = 576, not 3*round_up(144,32) = 480).
+Order-dependence: pad channels of a narrow slot are overwritten by its right-hand neighbour only if that neighbour is produced later; the
+check above passes for this graph.
+
+### Does the NPU's SiLU hurt boxes? (50 COCO frames, 46 reference detections >= 0.6, bf16, per-detection best same-class IoU)
+| SiLU | detections matched | IoU mean / min / p10 | abs score delta mean / max |
+|---|---|---|---|
+| exact | 46 / 46 | 0.997 / 0.988 / 0.995 | 0.003 / 0.011 |
+| NPU table (`SILU=npu`) | 46 / 46 | 0.997 / 0.988 / 0.995 | 0.003 / 0.012 |
+The earlier head-tensor error jump (1.1e-1 on two frames) does not show up in detections; the table SiLU is accurate enough for the kernel.
+(Reference = the fp32 model's own detections, not ground truth.)
+
 ### Remaining before / with the epilogue core
-1. Epilogue core: fp32 accumulate -> bias (extra B tile) -> SiLU table -> bf16 -> re-zero -> tile-granular drain; test on a real
-   layer pair chained through the arena (including one slotted producer), verified against the emulator's golden tensors.
-2. Generator reading `alloc_table.json` with an active-tile mask, pitch slack for 4 regions, strided A walks for 20 slot-reading 1x1
-   convs, special cases for 2 slot-reading 3x3 convs and the SPPF/AvgPool readers.
-3. Read `skills/aie-iron-design/references/` in mlir-aie for NPU1 BD / dimension limits before writing walk legality checks.
-4. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).
+1. Epilogue core: one fused kernel from `mm_silu_lut` (f32 accumulator in, bias from an extra B tile, table SiLU, bf16 store to the output
+   fifo; no in-place pass and no separate cast). Compile at m=128 to see whether the tanh table + stack fit L1 (else m=64); the matmul writes its f32
+   accumulator to a local buffer, not a fifo. Walk tile counts must match core acquires exactly (bias tile = one extra B acquire per output tile).
+2. Re-zero: one strided zero-write per layer from a zero buffer in DDR (`[H+1, 2, C]` strides `[Wp*P, P, 1]` for the adjacent right/left borders
+   plus a contiguous spill write); strided DDR->DDR is proven.
+3. Pad tiles: skipped drains with cores still computing would deadlock on fifo backpressure; drain pad-only tiles into a scratch sink or give each core
+   its own tile count via RTP (no latency saving unless M is split across columns).
+4. Regenerate `alloc_table.json` with a BLK that matches the tile (512 rows for m=128). Pair test: a 3x3 producer into its own region feeding a 3x3
+   consumer (bias, SiLU, re-zero, taps chained through the arena); test the slotted narrow producer separately (its consumer at model.2 is a
+   special-case 3x3 slot reader). Wrap every hardware run in `timeout` and check `xrt-smi examine` afterwards; a timeout is an AGENTS.md stop condition.
+5. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing the generator's legality checks.
+6. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).

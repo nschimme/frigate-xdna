@@ -155,31 +155,64 @@ def pad_cols(acc, width):
     return out
 
 
+DRAIN = os.environ.get("DRAIN", "tile")      # "tile": every conv drains round_up(C, 32) columns at the region pitch; "none": exactly C
+PITCH = {}                                    # region -> pixel pitch (elements), computed from the slot plan
+WRITTEN = {}                                  # region -> bool per column: real channels already produced this frame
+VIOL = collections.Counter()
+
+
+def up32(c):
+    return -(-c // 32) * 32
+
+
+def drain_w(C):
+    return up32(C) if DRAIN == "tile" else C
+
+
+def strided(base, N, width, P):
+    return np.lib.stride_tricks.as_strided(ARENA[base:], shape=(N, width), strides=(P * 4, 4))
+
+
 def new_fm(H, W, C, width=None):
     """Allocate (or view) the output FM for the tensor named in NEXT[0]."""
     name = NEXT[0]
     fm = FM(H, W, C, buf=np.zeros((1, 1), np.float32))   # shape only; buf replaced below
     slot = PLAN.get(name)
     R_ = slot[0] if slot is not None else name
+    c0 = slot[1] if slot is not None else 0
     if R_ not in REGIONS:
         Ctot = SHAPES[R_][1] if R_ in SHAPES else C
+        P = PITCH.get(R_, up32(Ctot))
         n_pix = FM(H, W, 1).N
         off = REGIONS.setdefault("_next", {"v": 0})["v"]
-        REGIONS["_next"]["v"] = off + n_pix * Ctot
-        REGIONS[R_] = dict(off=off, N=n_pix, Ctot=Ctot, H=H, W=W)
-    if slot is not None:
-        R, c0 = slot
-        reg = REGIONS[R]
-        w_ = C if width is None else width
-        if c0 + w_ > reg["Ctot"]:
-            OVERFLOW[name] += 1                      # a padded drain runs past the pixel pitch: corrupts the next pixel's channels
-        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])[:, c0:c0 + min(w_, reg["Ctot"] - c0)]
-        TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=R, region_off=reg["off"], c0=c0, pixel_stride=reg["Ctot"], pixels=fm.N, guard_front=fm.G, origin=fm.O))
-    else:
-        reg = REGIONS[name]
-        fm.buf = ARENA[reg["off"]:reg["off"] + reg["N"] * reg["Ctot"]].reshape(reg["N"], reg["Ctot"])
-        TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=name, region_off=reg["off"], c0=0, pixel_stride=C, pixels=fm.N, guard_front=fm.G, origin=fm.O))
+        REGIONS["_next"]["v"] = off + n_pix * P
+        REGIONS[R_] = dict(off=off, N=n_pix, Ctot=Ctot, P=P, H=H, W=W)
+        WRITTEN[R_] = np.zeros(P, bool)
+    reg = REGIONS[R_]
+    P = reg["P"]
+    fm.pitch, fm.region, fm.c0 = P, R_, c0
+    fm.buf = strided(reg["off"] + c0, reg["N"], C, P)                    # what readers see: C real channels
+    wd = drain_w(C) if width is None else width
+    fm.wbuf = strided(reg["off"] + c0, reg["N"], wd, P)                  # what the drain writes: tile-granular, flat
+    fm.wd = wd
+    if c0 + wd > P:
+        OVERFLOW[name] += 1                                              # past the pixel pitch: lands in the next pixel
+    TABLE.append(dict(tensor=name, H=H, W=W, C=C, Wp=fm.Wp, region=R_, region_off=reg["off"], c0=c0, pixel_pitch=P,
+                      drain_width=wd, pixels=fm.N, guard_front=fm.G, origin=fm.O))
     return fm
+
+
+def drained(out, q0, M, vals):
+    """Write the drain (all wd columns, pad channels zero) through the flat view and check the clobber invariant."""
+    wd, C = out.wd, out.C
+    if out.wbuf.shape[1] != vals.shape[1]:
+        vals = pad_cols(vals, out.wbuf.shape[1])
+    ws = WRITTEN[out.region]
+    lo, hi = out.c0 + C, out.c0 + wd
+    if hi > lo and ws[lo:min(hi, out.pitch)].any():
+        VIOL["padded drain clobbers an already-written slot: " + out.region] += 1
+    out.wbuf[q0:q0 + M] = vals
+    ws[out.c0:out.c0 + C] = True
 
 
 def conv_s1(fm, w, b, silu, groups):
@@ -202,10 +235,9 @@ def conv_s1(fm, w, b, silu, groups):
     acc += b[None, :]
     if silu:
         acc = silu_fn(acc)
-    out = new_fm(fm.H, fm.W, Cout, width_for(Cout))
-    out.buf[q0:q0 + M] = pad_cols(bf16(acc), out.buf.shape[1])
-    out.buf *= out.mask()[:, None]            # NEW: border / garbage / spill re-zeroing
-    out.buf = out.buf[:, :Cout]               # readers see only the real channels; padded writes already hit the arena
+    out = new_fm(fm.H, fm.W, Cout)
+    drained(out, q0, M, bf16(acc))
+    out.buf *= out.mask()[:, None]            # NEW: border / garbage / spill re-zeroing (real channels)
     USED[f"conv{kh}x{kw}s1" + ("g" if groups > 1 else "")] += 1
     return out
 
@@ -246,11 +278,10 @@ def conv_s2(fm, w, b, silu):
         acc = silu_fn(acc)
     acc = bf16(acc)
     # per-row re-layout pass (NEW): shared-border rows (Wo data + 1 border) -> std layout (Wo + 2)
-    out = new_fm(Ho, Wo, Cout, width_for(Cout))
-    accp = pad_cols(acc, out.buf.shape[1])
-    for i in range(Ho):
-        out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = accp[i * Wo1:i * Wo1 + Wo]
-    out.buf = out.buf[:, :Cout]
+    out = new_fm(Ho, Wo, Cout)
+    for i in range(Ho):  # per-row re-layout pass writes real channels only
+        out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = acc[i * Wo1:i * Wo1 + Wo]
+    WRITTEN[out.region][out.c0:out.c0 + Cout] = True
     USED["conv3x3s2 (parity planes + 2 per-row passes)"] += 1
     return out
 
@@ -322,6 +353,9 @@ def main():
     ARENA = np.zeros(int(os.environ.get('ARENA_ELEMS', 400_000_000)), np.float32)
     silu = silu_map(g)
     PLAN.update(plan_slots(g, shapes))
+    for t, (R, c0) in PLAN.items():   # pitch per region: round_up(Ctot, 32), grown so every tile-wide drain stays inside it
+        C_t = shapes[t][1] if t in shapes else 0
+        PITCH[R] = max(PITCH.get(R, up32(shapes[R][1])), c0 + (up32(C_t) if DRAIN == 'tile' else C_t))
     print(f'slot plan: {len(PLAN)} tensors slotted, copy fallbacks: {dict(COPIES)}')
     skip = set()
     for n in g.node:
@@ -346,10 +380,12 @@ def main():
     rnames = [o.name for o in ref.get_outputs()]
     pos = {n.output[0]: i for i, n in enumerate(g.node)}
     tot = {"found": 0, "match": 0}
+    IOUS, DS = [], []
     for p in IMGS[-NIMG:]:
         im = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB)
         x = (cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None].copy()
         vals = dict(zip(rnames, ref.run(None, {"images": x})))
+        for _k in WRITTEN: WRITTEN[_k][:] = False
         env = {"images": FM.from_nchw(bf16(x))}
         slices = {}
         for n in g.node:
@@ -363,7 +399,7 @@ def main():
                 print("MISSING INPUT", n.op_type, n.name, [(i, env.get(i) is not None) for i in n.input]); raise SystemExit(1)
             if t == "Conv":
                 a = {k.name: k for k in n.attribute}
-                w = init[n.input[1]]; b = init[n.input[2]] if len(n.input) > 2 else np.zeros(w.shape[0], np.float32)
+                w = init[n.input[1]]; b = bf16(init[n.input[2]]) if len(n.input) > 2 else np.zeros(w.shape[0], np.float32)
                 if w.shape[0] == 1 and w.shape[1] == 16:
                     continue
                 groups = a["group"].i if "group" in a else 1
@@ -421,18 +457,33 @@ def main():
             return i / u if u > 0 else 0
         found = 0
         for c, s, bx in d_ref:
-            best = max([iou(bx, b2) for c2, s2, b2 in d_emu if c2 == c] or [0])
+            cand = [(iou(bx, b2), s2) for c2, s2, b2 in d_emu if c2 == c]
+            best, bs = max(cand) if cand else (0.0, None)
+            IOUS.append(best); DS.append(abs(s - bs) if bs is not None else 1.0)
             found += best > 0.5
         tot["found"] += len(d_ref); tot["match"] += found
         print(f"{os.path.basename(p)}: ref dets {len(d_ref)}, matched (IoU>0.5) {found}; head output max rel err "
               f"{np.abs(out - rout).max() / (np.abs(rout).max() + 1e-9):.2e}")
-    print(f"TOTAL reference detections {tot['found']}, matched {tot['match']}")
+    iou_a, ds_a = np.array(IOUS), np.array(DS)
+    print(f"TOTAL reference detections {tot['found']}, matched {tot['match']}; IoU mean {iou_a.mean():.3f} min {iou_a.min():.3f} p10 {np.percentile(iou_a,10):.3f}; |score delta| mean {ds_a.mean():.3f} max {ds_a.max():.3f}")
     import json
     tab = {"arena_elements": int(REGIONS["_next"]["v"]), "arena_bytes_bf16": int(REGIONS["_next"]["v"]) * 2, "tensors": TABLE[:len(TABLE) // NIMG]}
     json.dump(tab, open("/sp/alloc_table.json", "w"))
     print(f"allocation table: {len(tab['tensors'])} tensors, arena {tab['arena_elements']/1e6:.1f} M elements ({tab['arena_bytes_bf16']/1e6:.1f} MB as bf16); copy fallbacks: {dict(COPIES)}")
-    print(f"padded drains that overflow their slot/region: {len(OVERFLOW)} tensors")
+    print(f"drains past the pixel pitch: {len(OVERFLOW)} tensors; clobbered already-written slots: {sum(VIOL.values())} {list(VIOL)[:3]}; regions with pitch slack: {sum(1 for r,v in REGIONS.items() if r != '_next' and v['P'] > up32(v['Ctot']))}")
     for k_, v_ in list(OVERFLOW.items())[:6]: print("   overflow:", k_)
+    cons = collections.defaultdict(list)
+    for nd in g.node:
+        for i_ in nd.input: cons[i_].append(nd)
+    def kind(nd):
+        if nd.op_type == "Conv":
+            w_ = init[nd.input[1]]; return f"conv{w_.shape[2]}x{w_.shape[3]}"
+        return nd.op_type
+    for r_, v_ in REGIONS.items():
+        if r_ == "_next" or v_["P"] <= up32(v_["Ctot"]): continue
+        mem = [(t["tensor"].split("/")[-3] + "/" + t["tensor"].split("/")[-2], t["C"], t["c0"]) for t in TABLE if t["region"] == r_][:4]
+        readers = collections.Counter(kind(c_) for t_ in {t["tensor"] for t in TABLE if t["region"] == r_} for c_ in cons[t_])
+        print(f"slack region {r_.split('/')[-3]}.. Ctot {v_['Ctot']} pitch {v_['P']}: members {mem}; readers {dict(readers)}")
     print("\nmechanisms used per frame:")
     for k, v in sorted(USED.items()): print(f"  {k}: {v // NIMG}")
     errs = sorted(ERR.items(), key=lambda kv: -kv[1])
