@@ -2,11 +2,12 @@
 NMS); the same logic as the apple-silicon-detector repo (MIT).
 """
 
-import cv2
 import numpy as np
 
 
 def post_process_nms_yolo(predictions, width, height, thr=0.4):
+    import cv2  # lazy: eval/bench only; the serving worker must not need OpenCV
+
     p = np.squeeze(predictions)
     if p.shape[0] < p.shape[1]:
         p = p.T
