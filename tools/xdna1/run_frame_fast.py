@@ -81,5 +81,5 @@ ious, ds = np.array(ious), np.array(ds)
 print(f"{len(IMGS)} frames; reference detections (>= 0.6): {nref}")
 if nref: print(f"  matched IoU>0.5: {int((ious > 0.5).sum())}/{nref}; IoU mean {ious.mean():.3f} min {ious.min():.3f}; |score delta| mean {ds.mean():.3f} max {ds.max():.3f}")
 med = {k_: np.median(v) * 1e3 for k_, v in T.items()}
-print(f"median ms/frame: device {med['device']:.1f} | host passes+syncs (numpy, incl. head readback) {med['host']:.1f} | layer 0 on CPU (numpy fp64 loop) {med['layer0']:.0f} | layer-0 push {med['push0']:.1f}")
-print(f"per frame (median): wall {np.median(wall)*1e3:.1f} ms | main-thread CPU {np.median(CPU['frame'])*1e3:.1f} core-ms (whole process {np.median(CPU['proc'])*1e3:.1f}) (layer 0 + host passes + head decode + waits) | of which during the device waits {np.median(CPU['wait'])*1e3:.1f} core-ms | clear per frame: {not NOCLEAR}")
+print(f"median ms/frame: device {med['device']:.1f} | host passes+syncs (numpy, incl. head readback) {med['host']:.1f}")
+print(f"per frame (median): wall {np.median(wall)*1e3:.1f} ms | main-thread CPU {np.median(CPU['frame'])*1e3:.1f} core-ms (whole process {np.median(CPU['proc'])*1e3:.1f}) (host passes + head decode + waits) | of which during the device waits {np.median(CPU['wait'])*1e3:.1f} core-ms | clear per frame: {not NOCLEAR}")
