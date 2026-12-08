@@ -28,6 +28,7 @@ from .cache.store import (
     recover,
     try_exclusive,
 )
+from .compiler import xdna1 as _xdna1
 from .compiler.jobs import TERMINAL_ERROR_STATES, JobManager
 from .compiler.real import BACKEND_ID as REAL_BACKEND_ID
 from .config import Config
@@ -111,7 +112,15 @@ class Supervisor:
         # the image (real backend) vs host dev (fake). Explicit args win;
         # otherwise probe the image layout. Keeps host tests fake without
         # extra configuration.
-        if compiler_backend_id is None and compiler_prefixes is None:
+        self.xdna1 = None
+        if compiler_backend_id == _xdna1.BACKEND_ID or (
+                compiler_backend_id is None and compiler_prefixes is None
+                and os.environ.get("FXDNA_BACKEND") == "xdna1"):
+            # AMD XDNA1 (Phoenix / Hawk Point) bf16 backend: own compiler,
+            # own worker, own cache identity (compiler/xdna1.py).
+            self.xdna1 = _xdna1.Xdna1Config.from_env()
+            compiler_backend_id = _xdna1.BACKEND_ID
+        elif compiler_backend_id is None and compiler_prefixes is None:
             if os.path.isdir("/opt/compile-venv") and os.path.isdir(
                     "/opt/quant-venv") and os.path.isdir("/opt/xilinx-xrt"):
                 from .compiler.launcher import CompilerPrefixes
@@ -160,7 +169,8 @@ class Supervisor:
         # worker_factory is the control-plane seam (tests inject a fake);
         # production default spawns the audited fxdna-worker binary.
         self._worker_factory = worker_factory
-        self._worker_bin = worker_bin or _native.worker_binary()
+        self._worker_bin = worker_bin or (
+            self.xdna1.worker_bin if self.xdna1 else _native.worker_binary())
         self._worker = None
         self._worker_generation = 0
         self._worker_compile_key: str | None = None
@@ -287,6 +297,14 @@ class Supervisor:
                              f" {sha256[:12]}…; re-submit explicitly")
         return path
 
+    def _identity(self) -> dict:
+        """Cache identity of the active backend (recipe, payload, target)."""
+        if self.xdna1 is not None:
+            return self.xdna1.identity()
+        return {"recipe_id": RECIPE_ID, "recipe_cfg": RECIPE_CONFIG_SHA256,
+                "payload": COMPILER_PAYLOAD_SHA256,
+                "target": TARGET_PROFILE, "compat": ARTIFACT_COMPAT_ID}
+
     def _make_backend_job(self, **kw):
         """Job factory: real audited backend when prefixes are configured,
         fake backend otherwise (hardware-free tests + offline development).
@@ -296,6 +314,17 @@ class Supervisor:
         the ref's current bytes: compiling newer bytes under an old
         key would corrupt the content-addressed cache.
         """
+        if self.xdna1 is not None and kw.get("compile_key"):
+            source_path = kw.get("source_path", "") or self._compile_source_path(
+                kw.get("source_sha256") or "")
+            return _xdna1.Xdna1CompileJob(
+                source_sha256=kw.get("source_sha256", ""),
+                compile_key=kw.get("compile_key", ""),
+                source_path=source_path,
+                workdir=os.path.join(self.data_dir, "work",
+                                     kw.get("job_uuid", "nojobs")),
+                config=self.xdna1, timeout_s=self.compiler_timeout_s,
+                data_dir=self.data_dir)
         if self.compiler_prefixes is not None and kw.get("compile_key"):
             from .compiler.real import RealCompileJob
             source_path = kw.get("source_path", "")
@@ -600,6 +629,7 @@ class Supervisor:
         audited backend id, recipe, target and compile stats.
         """
         ckey = job["compile_key"]
+        ident = self._identity()
         if self.registry.get_artifact(ckey):
             return
         # A directory without a row (quarantined/colliding) must not wedge
@@ -647,7 +677,8 @@ class Supervisor:
                 "backend": backend_id,
                 "compile_key": ckey, "source_sha256": source,
                 "artifact_sha256": sha256_bytes(rai_bytes),
-                "recipe_id": RECIPE_ID, "target_profile": TARGET_PROFILE,
+                "recipe_id": ident["recipe_id"],
+                "target_profile": ident["target"],
                 "compile_stats": {
                     "wall_s": round(result.wall_s, 1),
                     "peak_rss_kb": result.peak_rss_kb,
@@ -660,7 +691,8 @@ class Supervisor:
                 "backend": backend_id,
                 "compile_key": ckey, "source_sha256": source,
                 "artifact_sha256": sha256_bytes(rai_bytes),
-                "recipe_id": RECIPE_ID, "target_profile": TARGET_PROFILE,
+                "recipe_id": ident["recipe_id"],
+                "target_profile": ident["target"],
                 "note": "fake compile stand-in; not deployable"}
         else:
             raise FxdnaError(5, "COMPILE_FAILED",
@@ -671,7 +703,7 @@ class Supervisor:
         })
         self.registry.add_artifact(
             ckey, source, sha256_bytes(rai_bytes), len(rai_bytes),
-            RECIPE_ID, TARGET_PROFILE)
+            ident["recipe_id"], ident["target"])
         result = getattr(backend, "result", None)
         if getattr(result, "probe", "") == "ok":
             # Recorded native check for this runtime/target: the
@@ -689,7 +721,7 @@ class Supervisor:
         never clear it, passes never need repeating)."""
         from .cache.keys import validation_key as _vkey
         runtime = {"backend": self.compiler_backend_id,
-                   "target_profile": TARGET_PROFILE}
+                   "target_profile": self._identity()["target"]}
         runtime.update(extra or {})
         vkey = _vkey(artifact_sha256, serving_digest, runtime, suite)
         self.registry.record_validation(
@@ -784,9 +816,10 @@ class Supervisor:
             raise FxdnaError(UNSUPPORTED_CONTRACT, "UNSUPPORTED_CONTRACT",
                              "inspected input geometry missing; refusing to"
                              " key compilation on a default shape")
+        ident = self._identity()
         ckey = _compile_key(
-            digest, COMPILER_PAYLOAD_SHA256, RECIPE_ID,
-            RECIPE_CONFIG_SHA256, TARGET_PROFILE, ARTIFACT_COMPAT_ID,
+            digest, ident["payload"], ident["recipe_id"],
+            ident["recipe_cfg"], ident["target"], ident["compat"],
             {"shape": geometry, "dtype": "float32"})
         sdigest = _serving_digest(ckey, inspected)
         if self.registry.get_artifact(ckey):
@@ -1269,6 +1302,10 @@ class Supervisor:
     def _spawn_worker(self):
         if self._worker_factory is not None:
             return self._worker_factory()
+        if self.xdna1 is not None:
+            return _native.NativeWorker.spawn(
+                self._worker_bin, list(self.xdna1.lib_dirs),
+                xrt_root=self.xdna1.xrt_root)
         return _native.NativeWorker.spawn(self._worker_bin,
                                           _native.worker_lib_dirs())
 
@@ -1295,6 +1332,16 @@ class Supervisor:
                              self._ref_for_artifact(compile_key))
                 return False
             generation = self._worker_generation + 1
+            if self.xdna1 is not None and self._worker is not None:
+                # One NPU hardware context at a time: the XDNA1 device cannot
+                # host the old and the new worker together, so the old child
+                # retires first (an explicit swap, never a hot swap).
+                if not self._retire_or_track(self._worker):
+                    self._inhibit_quiet(
+                        "WORKER_RETIRE",
+                        self._ref_for_artifact(compile_key))
+                    return False
+                self._worker = None
             try:
                 worker = self._spawn_worker()
             except _native.WorkerError:

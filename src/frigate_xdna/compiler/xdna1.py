@@ -1,0 +1,237 @@
+"""XDNA1 (Ryzen AI Phoenix / Hawk Point, AIE2) compiler backend.
+
+bf16 with fp32 accumulation, one xclbin per model plan, one instruction stream
+per NPU segment.
+
+Same lifecycle interface as the vendor job (RealCompileJob): the JobManager
+drives it with poll(); the multi-second subprocess runs on a worker thread.
+The subprocess is tools/xdna1/compile_model.py running under the AIE toolchain
+interpreter; it never touches the NPU, so compiling while another model serves
+is safe.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+BACKEND_ID = "xdna1-bf16-v1"
+RECIPE_ID = "xdna1-bf16-v1"
+TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
+ARTIFACT_COMPAT_ID = "xdna1-artifact-v1"
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+
+
+@dataclass
+class Xdna1Config:
+    tools_dir: str
+    python: str  # interpreter with the AIE toolchain (mlir-aie, llvm-aie, onnx)
+    jobs: int = 4
+    lib_dirs: tuple = ("/usr/lib/x86_64-linux-gnu",)
+    xrt_root: str = "/usr"
+    _identity: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_env(cls, env=None) -> Xdna1Config:
+        env = os.environ if env is None else env
+        tools = env.get("FXDNA_XDNA1_TOOLS") or os.path.join(_REPO, "tools", "xdna1")
+        libs = tuple(
+            p
+            for p in (env.get("FXDNA_XDNA1_LIBS") or "/usr/lib/x86_64-linux-gnu").split(
+                ":"
+            )
+            if p
+        )
+        return cls(
+            tools_dir=tools,
+            python=env.get("FXDNA_XDNA1_PYTHON") or sys.executable,
+            jobs=int(env.get("FXDNA_XDNA1_JOBS") or 4),
+            lib_dirs=libs,
+            xrt_root=env.get("FXDNA_XDNA1_XRT_ROOT") or "/usr",
+        )
+
+    @property
+    def worker_bin(self) -> str:
+        return os.path.join(self.tools_dir, "fxdna-worker-xdna1")
+
+    def identity(self) -> dict:
+        """Cache identity (recipe / payload hashes, target, compat id).
+
+        Computed once by the toolchain interpreter.
+        """
+        if not self._identity:
+            r = subprocess.run(
+                [
+                    self.python,
+                    os.path.join(self.tools_dir, "compile_model.py"),
+                    "--identity",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"xdna1 toolchain identity failed: {r.stderr[-300:]}"
+                )
+            ident = json.loads(r.stdout.strip().splitlines()[-1])
+            self._identity = {
+                "recipe_id": RECIPE_ID,
+                "recipe_cfg": ident["recipe_config_sha256"],
+                "payload": ident["payload_sha256"],
+                "target": TARGET_PROFILE,
+                "compat": ARTIFACT_COMPAT_ID,
+            }
+        return dict(self._identity)
+
+
+@dataclass
+class CompileResult:
+    returncode: int
+    error: str = ""
+    rai_path: str = ""
+    wall_s: float = 0.0
+    peak_rss_kb: int = 0
+    vm_peak_kb: int = 0
+    bf16_sha256: str = ""
+    probe: str = (
+        ""  # no device is used while compiling, so there is never an in-compile probe
+    )
+    detail: str = ""
+
+
+class Xdna1CompileJob:
+    TERMINAL = (
+        "PREPARED",
+        "COMPILE_FAILED",
+        "RESOURCE_EXCEEDED",
+        "VALIDATION_FAILED",
+        "INTERRUPTED",
+    )
+    BACKEND_ID = BACKEND_ID
+
+    def __init__(
+        self,
+        source_sha256: str,
+        compile_key: str,
+        source_path: str,
+        workdir: str,
+        config: Xdna1Config,
+        timeout_s: float = 2700.0,
+        data_dir: str | None = None,
+        **ignored,
+    ):
+        self.source_sha256, self.compile_key = source_sha256, compile_key
+        self._source_path, self._workdir, self._cfg, self._timeout_s = (
+            source_path,
+            workdir,
+            config,
+            timeout_s,
+        )
+        self.state, self.elapsed_s = "QUEUED", 0.0
+        self.result: CompileResult | None = None
+        self.log: list[str] = []
+        self._phase = "COMPILING"
+        self._thread: threading.Thread | None = None
+        self._t0 = 0.0
+
+    @property
+    def phase(self) -> str:
+        return self._phase if self.state == "COMPILING" else self.state
+
+    def _run(self):
+        os.makedirs(self._workdir, exist_ok=True)
+        out = os.path.join(self._workdir, "model.rai")
+        t0 = time.monotonic()
+        cmd = [
+            self._cfg.python,
+            os.path.join(self._cfg.tools_dir, "compile_model.py"),
+            self._source_path,
+            os.path.join(self._workdir, "build"),
+            out,
+            str(self._cfg.jobs),
+        ]
+        env = {
+            "PATH": os.path.dirname(self._cfg.python) + ":/usr/bin:/bin",
+            "HOME": self._workdir,
+            "TMPDIR": self._workdir,
+            "PYTHONHASHSEED": "0",
+            "VIRTUAL_ENV": os.path.dirname(os.path.dirname(self._cfg.python)),
+        }
+        tail, done = [], {}
+        try:
+            p = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                cwd=self._workdir,
+                start_new_session=True,
+            )
+            timer = threading.Timer(self._timeout_s, lambda: os.killpg(p.pid, 9))
+            timer.start()
+            try:
+                for line in p.stdout:
+                    tail.append(line.rstrip())
+                    tail[:] = tail[-20:]
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("phase") == "DONE":
+                        done = msg
+                    elif msg.get("phase"):
+                        self._phase = {
+                            "PLANNING": "PREPARING",
+                            "PLANNED": "PREPARING",
+                            "STREAM": "COMPILING",
+                            "PACKING": "VALIDATING",
+                        }.get(msg["phase"], "COMPILING")
+                rc = p.wait()
+            finally:
+                timer.cancel()
+        except OSError as e:
+            self.result = CompileResult(
+                1, error=f"cannot start compiler: {e}", wall_s=time.monotonic() - t0
+            )
+            return
+        timed_out = rc in (-9, 137) and time.monotonic() - t0 >= self._timeout_s
+        self.result = CompileResult(
+            124 if timed_out else rc,
+            error="" if rc == 0 else " | ".join(tail[-3:])[:400],
+            rai_path=out if rc == 0 and os.path.isfile(out) else "",
+            wall_s=time.monotonic() - t0,
+            bf16_sha256=done.get("source_sha256", ""),
+            detail=json.dumps(done),
+        )
+
+    def poll(self, dt_s: float) -> str:
+        if self.state in self.TERMINAL:
+            return self.state
+        if self._thread is None:
+            self._t0 = time.monotonic()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+            self.state = "COMPILING"
+            self.log.append("compiling")
+            return self.state
+        self.elapsed_s = time.monotonic() - self._t0
+        if self._thread.is_alive():
+            return self.state
+        r = self.result
+        if r is None or r.returncode == 124:
+            self.state = "COMPILE_FAILED"
+            self.log.append("failed:timeout-or-crash")
+        elif r.returncode != 0 or not r.rai_path:
+            self.state = "COMPILE_FAILED"
+            self.log.append(f"failed:rc={r.returncode}:{r.error}")
+        else:
+            self.state = "PREPARED"
+            self.log.append("prepared")
+        return self.state

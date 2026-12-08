@@ -21,6 +21,19 @@ import make_artifact
 import plan_model
 
 
+def identity():
+    """What a cached artifact depends on besides the source bytes: the planner / generator / kernel / container sources and the toolchain versions."""
+    from importlib import metadata
+    h = hashlib.sha256()
+    files = ["plan.py", "plan_model.py", "plan_io.py", "make_artifact.py", "compile_model.py", "kernels/unified_gen.py"]
+    kdir = os.path.join(HERE, "kernels", "aie")
+    files += [os.path.join("kernels", "aie", f) for f in sorted(os.listdir(kdir))]
+    for f in sorted(files):
+        h.update(f.encode()); h.update(open(os.path.join(HERE, f), "rb").read())
+    tool = "|".join(f"{n}={metadata.version(n)}" for n in ("mlir-aie", "llvm-aie"))
+    return {"recipe_config_sha256": h.hexdigest(), "payload_sha256": hashlib.sha256(tool.encode()).hexdigest(), "toolchain": tool}
+
+
 def say(phase, **kw):
     print(json.dumps(dict(phase=phase, t=round(time.time(), 1), **kw)), flush=True)
 
@@ -74,4 +87,6 @@ def main(src, workdir, out, jobs=4):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--identity"]:
+        print(json.dumps(identity())); raise SystemExit(0)
     main(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 4)
