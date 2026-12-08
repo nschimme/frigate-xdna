@@ -5,12 +5,10 @@ the bf16 arena (a uint16 numpy view of the mapped buffer).
 import ctypes
 import os
 import subprocess
-import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan  # noqa: E402
+from . import plan
 
 _here = os.path.dirname(os.path.abspath(__file__))
 MAX_POOL_CHANNELS = 2048  # stack fast-path limit in hostpass.c

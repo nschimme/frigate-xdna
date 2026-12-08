@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start the XDNA1 development container with the layout the scripts in this directory and docs/XDNA1.md expect:
-#   /src      this repository (read-write: tools/xdna1/python.path is written there)
+#   /src      this repository (read-write: the interpreter path file is written there)
 #   /work     scratch: the Python venv (/work/venv), data directories, logs
 #   /models   your ONNX files (read-only)       /images   sample images for the checks (read-only, optional)
 # usage: dev-container.sh [--pid-host] [command ...]      (no command: an interactive shell)

@@ -18,7 +18,7 @@ g = h.make_graph([h.make_node("Conv", ["images", "w"], ["c"], strides=[8, 8], ke
                  [h.make_tensor_value_info("images", T.FLOAT, [1, 3, 320, 320])], [h.make_tensor_value_info("output0", T.FLOAT, [1, 84, 1600])], [w, shp])
 m = h.make_model(g, opset_imports=[h.make_opsetid("", 17)]); m.ir_version = 9; onnx.save(m, "$OUT")
 PY
-export PYTHONPATH=$REPO/src FXDNA_BACKEND=xdna1 FXDNA_DATA_DIR=$WORK/run/unsup-data FXDNA_MODEL_DIR=$WORK/run/unsup-models FXDNA_ENDPOINT=tcp://127.0.0.1:5556 FXDNA_XDNA1_PYTHON=$VENV/bin/python FXDNA_XDNA1_TOOLS=$TOOLS FXDNA_OFFLINE=true
+export PYTHONPATH=$REPO/src FXDNA_BACKEND=xdna1 FXDNA_DATA_DIR=$WORK/run/unsup-data FXDNA_MODEL_DIR=$WORK/run/unsup-models FXDNA_ENDPOINT=tcp://127.0.0.1:5556 FXDNA_XDNA1_PYTHON=$VENV/bin/python FXDNA_OFFLINE=true
 rm -rf "$FXDNA_DATA_DIR"; mkdir -p "$FXDNA_DATA_DIR"
 python3 -m frigate_xdna serve > $WORK/run/unsup-serve.log 2>&1 &
 SERVE=$!; trap 'kill -TERM $SERVE 2>/dev/null; wait $SERVE 2>/dev/null' EXIT

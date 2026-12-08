@@ -32,7 +32,6 @@ dispatch waits for that dispatch's values instead of reusing these.
 """
 
 import argparse
-import sys
 from pathlib import Path
 
 import aie.iron as iron
@@ -57,10 +56,8 @@ from aie.iron.device import from_name
 from aie.utils.hostruntime.argparse import add_compile_args
 from aie.utils.hostruntime.cli import run_design_cli
 
-# tools/xdna1 (plan.py, plan_model.py)
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import plan as plan_mod  # noqa: E402
-import plan_model as plan_model_mod  # noqa: E402
+from .. import plan as plan_mod
+from .. import plan_model as plan_model_mod
 
 
 def _as_tap(total_elems, offset, sizes, strides):

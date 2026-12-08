@@ -92,7 +92,7 @@ Repository: `Xilinx/mlir-aie`. Wheel `mlir_aie 1.4.6.dev116+g0b57a9b` from
 (nightly index; builds move).
 
 Establishes the IRON Python API, the `matrix_multiplication/whole_array`
-example and the `aie_kernels` sources that `tools/xdna1/kernels` derives from,
+example and the `aie_kernels` sources that `src/frigate_xdna/backends/xdna1/kernels` derives from,
 and the AIE API headers (MIT). Licence: Apache-2.0 WITH LLVM-exception (the
 wheel ships the text; copied to `licenses/`). Files derived from it are listed in
 `THIRD_PARTY_NOTICES.md`.

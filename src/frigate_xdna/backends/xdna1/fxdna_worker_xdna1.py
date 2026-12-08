@@ -25,7 +25,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 try:
-    import npu_pipeline
+    from . import npu_pipeline
 
     _IMPORT_ERROR = None
 except Exception as _e:  # noqa: BLE001 - reported on LOAD, never a silent exit

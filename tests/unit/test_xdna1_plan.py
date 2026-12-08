@@ -1,13 +1,6 @@
-import importlib.util
-import os
 import unittest
 
-_spec = importlib.util.spec_from_file_location(
-    "xdna1_plan",
-    os.path.join(os.path.dirname(__file__), "..", "..", "tools", "xdna1", "plan.py"),
-)
-plan = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(plan)
+from frigate_xdna.backends.xdna1 import plan
 
 
 class TestGeometry(unittest.TestCase):

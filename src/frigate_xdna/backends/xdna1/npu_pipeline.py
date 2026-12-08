@@ -8,18 +8,12 @@ or falls back to ONNX Runtime on one CPU thread. A hung NPU raises NpuTimeout.
 
 import collections
 import os
-import sys
 import tempfile
 import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hostpass  # noqa: E402
-import plan  # noqa: E402
-import plan_exec  # noqa: E402
-import plan_model  # noqa: E402
-import postproc  # noqa: E402
+from . import hostpass, plan, plan_exec, plan_model, postproc
 
 
 class NpuTimeout(RuntimeError):

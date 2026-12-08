@@ -24,7 +24,7 @@ example Ryzen 7 7840HS, 7940HS and 8845HS. Only the 7940HS is tested.
   Do **not** install AMD's `xrt_plugin*-amdxdna.deb`: it builds a DKMS kernel module and
   installs firmware on the host.
 - The model is compiled by this repository's own planner and kernels
-  (`tools/xdna1`) with the open **mlir-aie** and **llvm-aie (Peano)** toolchain.
+  (`src/frigate_xdna/backends/xdna1`) with the open **mlir-aie** and **llvm-aie (Peano)** toolchain.
   The AMD Ryzen AI / FlexMLRT payload used by the XDNA2 path is not involved.
 - Tested on: Debian 13 host (Proxmox kernel `7.0.14-30-pve`), firmware `1.5.5.391`,
   Podman 5.4 rootless, Ubuntu 26.04 container (XRT 2.21.75). Debian trixie-backports
@@ -50,7 +50,7 @@ example Ryzen 7 7840HS, 7940HS and 8845HS. Only the 7940HS is tested.
   on T-320.
 - **Work that stays on the CPU, by design.** The image-to-plane split (with fused NaN/Inf
   check), parity-plane splits between NPU segments, max-pools and resizes (native C,
-  `tools/xdna1/hostpass.c`), threshold-before-decode DFL head + NMS (`hp_decode_dfl_heads`
+  `src/frigate_xdna/backends/xdna1/hostpass.c`), threshold-before-decode DFL head + NMS (`hp_decode_dfl_heads`
   when the standard 3-scale DFL contract is present, or 1-thread ORT fallback). No NPU
   layer falls back to the CPU.
 
@@ -131,7 +131,8 @@ pip install "mlir_aie==1.4.6.dev116+g0b57a9b" "llvm-aie==22.0.0.2026120415+f09f5
     -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
 pip install onnx onnxruntime numpy pyzmq requests
 pip install opencv-python-headless        # only the check and benchmark scripts need it
-echo /work/venv/bin/python > tools/xdna1/python.path   # the worker starts with a minimal environment
+echo /work/venv/bin/python > src/frigate_xdna/backends/xdna1/python.path   # the worker starts with a minimal environment
+# tools/xdna1/python.path is still read as a fallback
 ```
 
 Those two wheel indexes publish nightlies; the pinned builds were still available on
@@ -157,7 +158,7 @@ python3 -m frigate_xdna health --ready                                  # exit 0
 |---|---|---|
 | `FXDNA_BACKEND` | unset (vendor backend) | `xdna1` selects this backend |
 | `FXDNA_XDNA1_PYTHON` | the running interpreter | interpreter that has mlir-aie, llvm-aie, onnx (compile only) |
-| `FXDNA_XDNA1_TOOLS` | `<repo>/tools/xdna1` | planner, kernels, worker |
+| `FXDNA_XDNA1_TOOLS` | `src/frigate_xdna/backends/xdna1` (package) | directory holding the worker launcher; a dir with its own compile_model.py overrides the compiler entry |
 | `FXDNA_XDNA1_JOBS` | 4 | parallel instruction-stream builds |
 | `FXDNA_XDNA1_LIBS`, `FXDNA_XDNA1_XRT_ROOT` | `/usr/lib/x86_64-linux-gnu`, `/usr` | XRT locations for the worker child |
 
@@ -225,14 +226,14 @@ images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a pers
 | `QUERY_TELEMETRY ... not supported`, `GET_ARRAY -EINVAL` | Driver older than the shim. Seen on kernels ≤ 6.17 with a recent shim. Use an older XRT package. |
 | `hw_context` creation fails (`ENODEV`) | Another process holds the NPU context (a previous worker, a benchmark). Only one exists at a time. |
 | `prepare` ends `UNSUPPORTED_CONTRACT` (exit 5) | The model uses an operator, attribute or shape the XDNA1 planner does not support; the daemon log line `Preparation failed ... reason=UNSUPPORTED_MODEL: ...` names it. |
-| `WORKER_ENV` on activate | The worker's interpreter lacks numpy / onnxruntime / pyxrt: set `tools/xdna1/python.path`. |
+| `WORKER_ENV` on activate | The worker's interpreter lacks numpy / onnxruntime / pyxrt: set `backends/xdna1/python.path`. |
 | ~180 ms first request | NPU runtime autosuspend (see above). |
 
 ## Credits and licensing
 
 The bring-up learnings come from public hardware research:
 [open-xdna](https://github.com/Scottcjn/open-xdna) (AGPL-3.0) and the OGX work (MIT).
-No source from either is copied here. Some files under `tools/xdna1/kernels` are
+No source from either is copied here. Some files under `src/frigate_xdna/backends/xdna1/kernels` are
 adapted from [mlir-aie](https://github.com/Xilinx/mlir-aie) examples (Apache-2.0
 WITH LLVM-exception, Copyright AMD) and keep their notices; the licence text is in
 `licenses/`, and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) lists exactly

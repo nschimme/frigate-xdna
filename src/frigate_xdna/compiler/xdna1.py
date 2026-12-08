@@ -5,7 +5,7 @@ per NPU segment.
 
 Same lifecycle interface as the vendor job (RealCompileJob): the JobManager
 drives it with poll(); the multi-second subprocess runs on a worker thread.
-The subprocess is tools/xdna1/compile_model.py running under the AIE toolchain
+The subprocess is backends/xdna1/compile_model.py running under the AIE toolchain
 interpreter; it never touches the NPU, so compiling while another model serves
 is safe.
 """
@@ -25,7 +25,12 @@ RECIPE_ID = "xdna1-bf16-v1"
 TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
 ARTIFACT_COMPAT_ID = "xdna1-artifact-v1"
 UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # printed by compile_model.py
-_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+_PKG = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "backends", "xdna1"))
+# Directory containing the `frigate_xdna` package: the compile child imports
+# the planner/generator through it (python -m), it is not run by file path.
+_SRC_ROOT = os.path.abspath(os.path.join(_PKG, "..", "..", ".."))
+_COMPILE_MODULE = "frigate_xdna.backends.xdna1.compile_model"
 
 
 @dataclass
@@ -40,7 +45,7 @@ class Xdna1Config:
     @classmethod
     def from_env(cls, env=None) -> Xdna1Config:
         env = os.environ if env is None else env
-        tools = env.get("FXDNA_XDNA1_TOOLS") or os.path.join(_REPO, "tools", "xdna1")
+        tools = env.get("FXDNA_XDNA1_TOOLS") or _PKG
         libs = tuple(
             p
             for p in (env.get("FXDNA_XDNA1_LIBS") or "/usr/lib/x86_64-linux-gnu").split(
@@ -60,6 +65,15 @@ class Xdna1Config:
     def worker_bin(self) -> str:
         return os.path.join(self.tools_dir, "fxdna-worker-xdna1")
 
+    def compile_argv(self) -> list:
+        """Interpreter + entry point of the compile child. An explicit
+        FXDNA_XDNA1_TOOLS directory holding its own compile_model.py wins
+        (dev/test override); otherwise the packaged module runs via -m."""
+        script = os.path.join(self.tools_dir, "compile_model.py")
+        if self.tools_dir != _PKG and os.path.isfile(script):
+            return [self.python, script]
+        return [self.python, "-m", _COMPILE_MODULE]
+
     def identity(self) -> dict:
         """Cache identity (recipe / payload hashes, target, compat id).
 
@@ -67,14 +81,11 @@ class Xdna1Config:
         """
         if not self._identity:
             r = subprocess.run(
-                [
-                    self.python,
-                    os.path.join(self.tools_dir, "compile_model.py"),
-                    "--identity",
-                ],
+                [*self.compile_argv(), "--identity"],
                 capture_output=True,
                 text=True,
                 timeout=120,
+                env=dict(os.environ, PYTHONPATH=_SRC_ROOT),
             )
             if r.returncode != 0:
                 raise RuntimeError(
@@ -151,8 +162,7 @@ class Xdna1CompileJob:
         out = os.path.join(self._workdir, "model.rai")
         t0 = time.monotonic()
         cmd = [
-            self._cfg.python,
-            os.path.join(self._cfg.tools_dir, "compile_model.py"),
+            *self._cfg.compile_argv(),
             self._source_path,
             os.path.join(self._workdir, "build"),
             out,
@@ -163,6 +173,7 @@ class Xdna1CompileJob:
             "HOME": self._workdir,
             "TMPDIR": self._workdir,
             "PYTHONHASHSEED": "0",
+            "PYTHONPATH": _SRC_ROOT,
             "VIRTUAL_ENV": os.path.dirname(os.path.dirname(self._cfg.python)),
         }
         tail, done = [], {}

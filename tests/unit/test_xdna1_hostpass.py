@@ -14,12 +14,11 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_ONNX = False
 
-_xdna1_dir = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "tools", "xdna1")
+_tool = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__), "..", "..", "tools", "xdna1", "test_hostpass.py"
+    )
 )
-_tool = os.path.join(_xdna1_dir, "test_hostpass.py")
-if _xdna1_dir not in sys.path:
-    sys.path.insert(0, _xdna1_dir)
 
 
 @unittest.skipUnless(
@@ -88,7 +87,7 @@ def _dfl_reference_decode(box_maps, cls_maps, strides, img_wh, score_thr=0.25):
 @unittest.skipUnless(shutil.which("gcc") and HAVE_ONNX, "needs gcc and onnx")
 class TestNativeDflAndOps(unittest.TestCase):
     def _dummy_plan_for_heads(self, img_size, cc):
-        import plan_model
+        from frigate_xdna.backends.xdna1 import plan_model
 
         inits, nodes = [], []
         rng = np.random.default_rng(7)
@@ -194,8 +193,7 @@ class TestNativeDflAndOps(unittest.TestCase):
         return P, scales
 
     def test_planes_img_chw_checked_valid_and_nonfinite(self):
-        import hostpass
-        import plan_model
+        from frigate_xdna.backends.xdna1 import hostpass, plan_model
 
         P, _ = self._dummy_plan_for_heads(320, 18)
         hp_img = next(
@@ -225,9 +223,7 @@ class TestNativeDflAndOps(unittest.TestCase):
         _ = plan_model
 
     def test_native_dfl_decode_matches_reference_at_320_and_640(self):
-        import hostpass
-        import plan
-        import plan_exec
+        from frigate_xdna.backends.xdna1 import hostpass, plan, plan_exec
 
         for img_size, cc in ((320, 18), (640, 80)):
             P, scales = self._dummy_plan_for_heads(img_size, cc)

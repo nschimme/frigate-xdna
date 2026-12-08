@@ -14,9 +14,7 @@ import numpy as np
 import onnx
 from onnx import numpy_helper, shape_inference, utils
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan_io  # noqa: E402
-import plan_model  # noqa: E402
+from . import plan_io, plan_model
 
 
 def _const_map(g):

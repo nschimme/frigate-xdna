@@ -22,3 +22,4 @@ PLUS_API_KEY
 # only; never committed — see packaging/vendor-bundle.json).
 packaging/vendor-input/
 tools/xdna1/python.path
+src/frigate_xdna/backends/xdna1/python.path

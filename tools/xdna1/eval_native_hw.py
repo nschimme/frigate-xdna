@@ -17,13 +17,10 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src")
 )
-import npu_pipeline  # noqa: E402
-import postproc  # noqa: E402
-
+from frigate_xdna.backends.xdna1 import npu_pipeline, postproc  # noqa: E402
 from frigate_xdna.models.contracts import RawYoloProfile, decode_yolo_raw  # noqa: E402
 
 xb, sdir = sys.argv[1], sys.argv[2]

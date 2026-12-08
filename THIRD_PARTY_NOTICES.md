@@ -35,7 +35,7 @@ task must reproduce the per-file licence mapping
 the image. Nothing in this repository re-licences those binaries, and no
 vendor tarball, licence PDF, or private model is committed here.
 
-## AMD XDNA1 backend (`xdna1-bf16-v1`, `tools/xdna1`, `src/frigate_xdna/compiler/xdna1.py`)
+## AMD XDNA1 backend (`xdna1-bf16-v1`, `src/frigate_xdna/backends/xdna1`, `src/frigate_xdna/compiler/xdna1.py`)
 
 This backend does not use the AMD vendor payload above. It runs on the host's
 in-kernel `amdxdna` driver, the distribution's XRT userspace packages and the
@@ -48,14 +48,14 @@ section 4). The licence text is `licenses/Apache-2.0-with-LLVM-exception.txt`
 (verbatim from the `mlir_aie` wheel). They are not covered by the project MIT
 licence.
 
-* `tools/xdna1/kernels/unified_gen.py`: adapted from the mlir-aie programming
+* `src/frigate_xdna/backends/xdna1/kernels/unified_gen.py`: adapted from the mlir-aie programming
   example `matrix_multiplication/whole_array` (Copyright (C) 2024-2026 Advanced
   Micro Devices, Inc.).
-* `tools/xdna1/kernels/aie/mm_bias_silu_bf16.cc`: adapted from mlir-aie
+* `src/frigate_xdna/backends/xdna1/kernels/aie/mm_bias_silu_bf16.cc`: adapted from mlir-aie
   `aie_kernels/transformer/mm_activation_epilogue.cc` (Copyright (C) 2026
   Advanced Micro Devices, Inc.).
 
-Every other file under `tools/xdna1` (the planner, host passes, worker,
+Every other file under `src/frigate_xdna/backends/xdna1` (the planner, host passes, worker,
 benchmarks, emulators and the remaining design scripts) is original project
 code under the project licence. They call the mlir-aie / IRON Python API and
 include the AIE API headers (`aie_api/*`, MIT, Copyright Xilinx, Inc. and

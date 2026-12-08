@@ -1,6 +1,5 @@
 import os
 import shutil
-import sys
 import unittest
 
 import numpy as np
@@ -12,9 +11,6 @@ try:
     HAVE_ONNX = True
 except ImportError:  # pragma: no cover
     HAVE_ONNX = False
-
-_dir = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "xdna1")
-sys.path.insert(0, os.path.abspath(_dir))
 
 
 def _conv_node(inits, nodes, name, x, cin, cout, k, stride=1, silu=True, rng=None):
@@ -539,7 +535,7 @@ def _ref_conv_model_head(model, P, x_chw):
 @unittest.skipUnless(HAVE_ONNX, "onnx not installed")
 class TestPlanModelSynthetic(unittest.TestCase):
     def setUp(self):
-        import plan_model
+        from frigate_xdna.backends.xdna1 import plan_model
 
         self.pm = plan_model
         self.P = plan_model.build(_tiny_model(), 128)
@@ -596,11 +592,13 @@ class TestPlanModelSynthetic(unittest.TestCase):
 @unittest.skipUnless(HAVE_ONNX, "onnx not installed")
 class TestPlanModelMultiSize(unittest.TestCase):
     def _verify_fp32(self, model, m=None):
-        import hostpass
-        import make_artifact
-        import plan
-        import plan_exec
-        import plan_model
+        from frigate_xdna.backends.xdna1 import (
+            hostpass,
+            make_artifact,
+            plan,
+            plan_exec,
+            plan_model,
+        )
 
         P = plan_model.build(model, m or plan_model.DEFAULT_TILE_M)
         self.assertEqual(plan_model.check(P), [])
@@ -702,7 +700,7 @@ class TestPlanModelMultiSize(unittest.TestCase):
 )
 class TestPlanModelReal(unittest.TestCase):
     def test_whole_model_static_check(self):
-        import plan_model
+        from frigate_xdna.backends.xdna1 import plan_model
 
         P = plan_model.build(
             shape_inference.infer_shapes(onnx.load(os.environ["MODEL"]))

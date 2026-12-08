@@ -5,7 +5,8 @@ the mlir-aie / Peano toolchain of the running interpreter), pack. Never touches 
 Streams are built `jobs` at a time into private work dirs; every build must emit the
 identical xclbin (the design depends only on the plan), otherwise the compile fails.
 
-usage: compile_model.py SOURCE.onnx WORKDIR OUT.rai [JOBS]
+usage: python -m frigate_xdna.backends.xdna1.compile_model
+       SOURCE.onnx WORKDIR OUT.rai [JOBS]
 Prints one JSON line per phase to stdout (the job manager reads them).
 """
 
@@ -21,15 +22,15 @@ import numpy as np
 import onnx
 from onnx import shape_inference
 
+from . import make_artifact, plan_model
+
 # Builds of one plan differ only in xclbin build metadata (timestamps / UUIDs,
 # ~60 bytes measured); anything beyond this many bytes is a different design.
 MAX_XCLBIN_METADATA_DIFF = 128
 UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # mapped to UNSUPPORTED_CONTRACT
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import make_artifact  # noqa: E402
-import plan_model  # noqa: E402
-
+# Directory holding the `frigate_xdna` package: the generator subprocess needs it.
+_SRC_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
 def identity():
     """Cache key inputs: planner/generator/kernel sources and toolchain versions."""
@@ -69,7 +70,8 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
     xb, ib = os.path.join(d, "design.xclbin"), os.path.join(d, "insts.bin")
     cmd = [
         sys.executable,
-        os.path.join(HERE, "kernels", "unified_gen.py"),
+        "-m",
+        "frigate_xdna.backends.xdna1.kernels.unified_gen",
         "--dev",
         "npu",
         "--layers",
@@ -94,7 +96,7 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
         cwd=d,
         capture_output=True,
         text=True,
-        env=dict(os.environ, PYTHONHASHSEED="0"),
+        env=dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=_SRC_ROOT),
     )
     with open(os.path.join(d, "build.log"), "w") as fp:
         fp.write(r.stdout + r.stderr)

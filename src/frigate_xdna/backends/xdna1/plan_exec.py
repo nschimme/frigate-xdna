@@ -6,14 +6,10 @@ packed weights (stored -> logical maps, duplicated Add rows, R-splits), epilogue
 AvgPool, max-pool, nearest resize) and layer 0. fp32 mode isolates addressing bugs.
 """
 
-import os
-import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan  # noqa: E402
-import plan_model  # noqa: E402
+from . import plan, plan_model
 
 strided = np.lib.stride_tricks.as_strided
 

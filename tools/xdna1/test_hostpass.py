@@ -12,11 +12,15 @@ import numpy as np
 import onnx
 from onnx import shape_inference
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import hostpass  # noqa: E402
-import plan  # noqa: E402
-import plan_exec  # noqa: E402
-import plan_model  # noqa: E402
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src")
+)
+from frigate_xdna.backends.xdna1 import (  # noqa: E402
+    hostpass,
+    plan,
+    plan_exec,
+    plan_model,
+)
 
 MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx")
 model = shape_inference.infer_shapes(onnx.load(MODEL))

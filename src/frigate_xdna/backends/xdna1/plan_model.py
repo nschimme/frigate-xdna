@@ -10,14 +10,12 @@ Slice/Split outputs are channel views of their source. `li` maps every stored ch
 to its logical channel (-1 = pad).
 """
 
-import os
 import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan  # noqa: E402
+from . import plan
 
 LAY = "shr"
 DEFAULT_TILE_M = 64
