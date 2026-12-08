@@ -199,3 +199,36 @@ output buffer from DDR. Built with `-M 512 -K 256 -N 128 -N2 128`, bf16 -> bf16,
 - Also noted: M, K, N are `DispatchTime` parameters in `whole_array` (the example has `--dynamic` to
   run several shapes from one compile), which may allow one xclbin to serve all layers; how its
   instruction stream is produced per shape (host CPU cost) is unexamined.
+
+## 3x3 convolutions (81 of 140 layers, most of the FLOPs): feasibility
+- No bf16 3x3 kernel exists in mlir-aie (`conv2dk3` is int8 -> uint8, `ml/` has no bf16 conv); host im2col
+  is ruled out by the CPU gate (it would run on every layer of every frame).
+- **DMA zero padding works on NPU1.** `basic/dma_padding` lists only NPU2 in its lit file, but its "zero" case
+  needs no `CONSTANT_PAD_VALUE` register; run on this NPU (`python3 objectfifo.py --api forward --pad zero`)
+  it produced `[0,0,0,0,0,1,2,3,4,5,6,7,0,0,0,0]`: input widened by before/after zeros from the MemTile
+  MM2S DMA. `TensorAccessPattern` also takes an element offset and `.pad([(before, after), ...])` per
+  dimension.
+- So a 3x3 conv can be expressed as K-accumulation over 9 shifted taps of an HWC feature map: the
+  A-operand access pattern walks the map with zero-padded borders, so no expanded im2col copy is needed
+  in DDR (Cin x 9 columns are streamed, not stored). Still to verify: 2-D (H, W) padding with a per-row
+  window in a single descriptor, descriptor/BD limits with the 9-tap pattern, and stride-2 layers.
+- Not tested on hardware: any actual conv-through-GEMM with padded taps; this is the highest remaining
+  risk, ahead of the SiLU epilogue (`ml/mm_activation_epilogue` exists as a reference, unread).
+
+## Remaining plan (advisor-ordered)
+1. **Fixed buffer set + table-driven N-layer chain.** One packed weight blob, one activation arena with
+   layer outputs at compile-time offsets (TensorAccessPattern offsets; Concat/Split/Slice become column
+   ranges), plus input/output. Run N = 2, 4, 8 consecutive real 1x1 layers (constant M); report
+   synchronous latency and process CPU vs N, and verify every layer. Questions: does host CPU per frame
+   stay flat as N grows, and what is the synchronous us per chained layer (the 33 ms estimate used
+   *queued* costs from independent dispatches, but Frigate's REQ/REP gives one frame in flight and layers
+   depend on each other, so it is likely optimistic)?
+2. **Fix the descriptor-reuse warning** before relying on chaining: add an explicit completion point
+   (finish layer 1's task groups) before `barrier.set(3)`; require warning-free compile; check bitwise
+   identical outputs over ~1,000 runs with fixed inputs and verify every run with changing inputs.
+3. **3x3 via padded DMA taps** on one real layer (shape from `shape_table.py`), bf16 with fp32 accumulate.
+4. **Epilogue:** fp32 accumulate + SiLU + bf16 cast.
+5. **Per-frame host work counts against the gate:** Frigate sends float32 NCHW; bf16/HWC conversion, DFL
+   decode and NMS run on the CPU every frame. Measure end-to-end CPU per frame; consider converting
+   layout on the NPU. Keep shapes specialized at compile time (if `--dynamic` builds instruction streams
+   on the host per dispatch it costs CPU every frame).
