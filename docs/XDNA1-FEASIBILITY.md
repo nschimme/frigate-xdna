@@ -179,3 +179,23 @@ Interpolating measured queued us/row by K (N scaled by padded/128) over all 139 
 **~33 ms/frame (~30 fps) of NPU time, before SiLU, layout and non-conv ops**. Right at the assumed
 gate, so both levers matter: a narrow-N mapping (reduce the 2.17x padding) and chaining (host CPU:
 140 submissions x ~45 us = ~6 ms of Python CPU per frame, ~19% of a core at 30 fps vs the <5% target).
+
+## Chained layers in one dispatch (prototype, `tools/xdna1/kernels/whole_array_chain.py`)
+Derived from mlir-aie's `whole_array.py` (Apache-2.0 WITH LLVM-exception; original header kept).
+Changes: RTP buffer holds two layers' trip counts; the core runs two loops, waiting on barrier values
+1 and 3; the runtime sequence issues layer 1, sets barrier 3, then issues layer 2 reading layer 1's
+output buffer from DDR. Built with `-M 512 -K 256 -N 128 -N2 128`, bf16 -> bf16, 4 columns; verified by
+`tools/xdna1/bench_chain.py`:
+
+- Both outputs correct on hardware: layer 1 max rel err 6.5e-3 (bf16 accumulation, see above), layer 2
+  4.4e-3 checked against a reference fed with the device's own layer-1 output; all outputs nonzero.
+- One dispatch, two different GEMM shapes: p50 324 us synchronous, 207 us queued; process CPU 64 us per
+  dispatch (5 buffer objects instead of 3, so more per-submission work than a single GEMM).
+- aiecc warns that layer-2 shim descriptors reuse BD IDs "without a completion guarantee"; no
+  corruption seen in this run (one shape, one data set), but this needs a stress test across shapes
+  and repeats before relying on it.
+- Not yet shown: more than two layers, layer-2 consuming fp32 accumulation + epilogue, layers whose
+  shapes differ in more than K/N (e.g. different M), and a table-driven loop for 140 layers.
+- Also noted: M, K, N are `DispatchTime` parameters in `whole_array` (the example has `--dynamic` to
+  run several shapes from one compile), which may allow one xclbin to serve all layers; how its
+  instruction stream is produced per shape (host CPU cost) is unexamined.
