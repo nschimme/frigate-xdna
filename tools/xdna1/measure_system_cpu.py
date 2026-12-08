@@ -1,7 +1,7 @@
 """System-wide CPU cost per frame (includes kernel / driver work): busy jiffies from /proc/stat (user+nice+system+irq+softirq) over a steady loop of the production path
 (input -> planes -> 8 NPU segments + host passes -> head decode (ORT, 1 thread, no spinning) -> NMS), versus an idle window of equal length and ORT 1/4-thread loops. Interleaved, repeated.
 Also a soak record: per-frame wall p50/p99 and per-segment device medians (first/last third).  usage: measure_system_cpu.py XCLBIN STREAM_DIR [FRAMES] [REPEATS]   env MODEL, IMAGES"""
-import glob, json, os, sys, time
+import glob, os, sys, time
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); os.environ.setdefault("OMP_NUM_THREADS", "1"); os.environ.setdefault("MKL_NUM_THREADS", "1")
 import numpy as np, onnx, onnxruntime as ort, cv2, pyxrt
 from onnx import shape_inference, utils

@@ -1,4 +1,4 @@
-import sys, collections, numpy as np, onnx
+import sys, numpy as np, onnx
 from onnx import shape_inference
 m = shape_inference.infer_shapes(onnx.load(sys.argv[1])); g = m.graph
 sh = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in list(g.value_info)+list(g.output)+list(g.input)}

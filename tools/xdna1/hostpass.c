@@ -50,6 +50,20 @@ void hp_planes_img(u16 *a, const float *img, int H, long E, long O, int wpin, in
         }
 }
 
+/* same, from an NCHW float32 image (Frigate's input layout), no transpose needed */
+void hp_planes_img_chw(u16 *a, const float *img, int H, long E, long O, int wpin, int w) {
+    long n = (long)H * H;
+    for (int part = 0; part < 2; part++)
+        for (int k = part; k < H / 2 + part; k++) {
+            int y = part == 0 ? 2 * k : 2 * k - 1;
+            long dst = (part == 0 ? E : O) + (long)k * wpin * w;
+            for (int x = 0; x < H; x++) {
+                const float *p = img + (long)y * H + x; u16 *d = a + dst + (long)(x + 1) * w;
+                d[0] = f2bf(p[0]); d[1] = f2bf(p[n]); d[2] = f2bf(p[2 * n]);
+            }
+        }
+}
+
 /* destination channel i takes source stored channel cmap[i] (-1: zero): the dst slot's logical channels (duplicates for Add slots) looked up in the source */
 static inline void store_px(u16 *a, Map d, int y, int x, const u16 *src, const int *cmap) {
     u16 *p = a + PIX(d, y, x);

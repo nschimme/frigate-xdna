@@ -1,0 +1,36 @@
+"""(1) Frame-level equivalence of the native and numpy host paths on real hardware, one process / one arena / one device: head outputs must be bit-identical on N frames
+(native, numpy, native again, interleaved). (2) Detection accuracy of the native path vs ORT fp32 on M frames.  usage: eval_native_hw.py XCLBIN STREAMS [N_EQ] [N_EVAL]  env MODEL IMAGES"""
+import glob
+import os
+import sys
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); os.environ.setdefault("OMP_NUM_THREADS", "1")
+import cv2
+import numpy as np
+import onnx
+import onnxruntime as ort
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import npu_pipeline
+import postproc
+
+xb, sdir = sys.argv[1], sys.argv[2]; N_EQ = int(sys.argv[3]) if len(sys.argv) > 3 else 16; N_EV = int(sys.argv[4]) if len(sys.argv) > 4 else 50
+MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx"); imgs = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))
+pipe = npu_pipeline.NpuPipeline(MODEL, xb, sdir); pipe.attach_exec(onnx.shape_inference.infer_shapes(onnx.load(MODEL)))
+print("explicit CPU work:", pipe.describe()["cpu_host_passes"], "|", pipe.describe()["cpu_head_decode"])
+def load(p):
+    im = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB); return np.ascontiguousarray((cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None])
+same = 0
+for p in imgs[:N_EQ]:
+    x = load(p); a = pipe.infer_raw(x); b = pipe.infer_raw_numpy(x); c = pipe.infer_raw(x)
+    same += bool(np.array_equal(a, b) and np.array_equal(a, c))
+print(f"frame-level equivalence (native vs numpy vs native, same arena): {same}/{N_EQ} frames bit-identical")
+so = ort.SessionOptions(); so.log_severity_level = 3; ref_s = ort.InferenceSession(MODEL, so, providers=["CPUExecutionProvider"])
+ious, ds, nref, nfp = [], [], 0, 0
+for p in imgs[-N_EV:]:
+    x = load(p); out = pipe.infer_raw(x); ref = ref_s.run(None, {"images": x})[0]
+    r = postproc.dets(ref, 0.6); i_, d_ = postproc.match_stats(r, postproc.dets(out, 0.3)); ious += i_; ds += d_; nref += len(r)
+ious, ds = np.array(ious), np.array(ds)
+print(f"native hardware path vs ORT fp32, {N_EV} frames: {int((ious > 0.5).sum())}/{nref} reference detections matched; IoU mean {ious.mean():.3f} min {ious.min():.3f} p10 {np.percentile(ious, 10):.3f}; |score delta| mean {ds.mean():.3f} max {ds.max():.3f}")
+# wait-timeout behaviour is exercised by construction (every dispatch above ran through wait(timeout)); segment medians for the record
+print("segment medians (ms):", {f"{a}:{b}": round(float(np.median(v)), 2) for (a, b), v in pipe.seg_ms.items()})

@@ -46,7 +46,7 @@ edge = np.zeros((H, H), bool); edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -
 nd = np.ones(PIX, bool); nd[data_pix] = False
 def check(img, out):
     r0, r1, sink = out
-    prev = bfr(img); res = []
+    prev = bfr(img); 
     ref0 = silu_npu(conv3(prev, w0, b0).astype(np.float32)); got0 = r0[data_pix][:, :NR].reshape(H, H, NR)
     e0 = np.abs(got0 - ref0) / (np.abs(ref0).max() + 1e-9)
     pad_nz = int(np.count_nonzero(r0[:, NR:])) + int(np.count_nonzero(r0[nd][:, :NR]))

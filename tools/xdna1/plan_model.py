@@ -167,7 +167,7 @@ def build(model, m=128):
     # ---- 3. regions --------------------------------------------------------------------------------------------------
     regions = {}
     def region_for(t):
-        s = slots[t]
+        slots[t]
         if t in assign: return assign[t]
         return (t, 0)
     for t, s in slots.items():

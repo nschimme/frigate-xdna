@@ -408,7 +408,7 @@ def main():
         mref.graph.output.append(helper.make_tensor_value_info(t, onnx.TensorProto.FLOAT, None))
     ref = ort.InferenceSession(mref.SerializeToString(), so, providers=["CPUExecutionProvider"])
     rnames = [o.name for o in ref.get_outputs()]
-    pos = {n.output[0]: i for i, n in enumerate(g.node)}
+    {n.output[0]: i for i, n in enumerate(g.node)}
     tot = {"found": 0, "match": 0}
     IOUS, DS = [], []
     for p in IMGS[-NIMG:]:
@@ -417,7 +417,6 @@ def main():
         vals = dict(zip(rnames, ref.run(None, {"images": x})))
         for _k in WRITTEN: WRITTEN[_k][:] = False
         env = {"images": FM.from_nchw(bf16(x))}
-        slices = {}
         for n in g.node:
             if n.name in skip:
                 continue

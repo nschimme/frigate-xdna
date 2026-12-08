@@ -3,7 +3,7 @@ import os, sys, time
 import numpy as np, onnx, onnxruntime as ort, cv2
 from onnx import helper, TensorProto, shape_inference
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan, plan_model, plan_exec
+import plan_model, plan_exec
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "fp32"
 IMAGE = sys.argv[2] if len(sys.argv) > 2 else "/images/000000000139.jpg"

@@ -4,7 +4,7 @@ import glob, os, sys, time
 import numpy as np, onnx, onnxruntime as ort, cv2
 from onnx import shape_inference, utils
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan, plan_model, plan_exec, postproc
+import plan_model, plan_exec, postproc
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 10
 mode = sys.argv[2] if len(sys.argv) > 2 else "bf16"

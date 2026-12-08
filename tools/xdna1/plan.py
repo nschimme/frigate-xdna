@@ -104,7 +104,7 @@ class LayerSpec:
     @classmethod
     def from_str(cls, s):
         f = s.split(":")
-        ints = [int(v) for v in f[1:14]] + ([int(f[13])] if False else [])
+        [int(v) for v in f[1:14]] + ([int(f[13])] if False else [])
         kind, H, Cin, N, mode, in_buf, ib, iP, ic, ob, oP, oc, wo = f[0], *[int(v) for v in f[1:13]]
         return cls(kind, H, Cin, N, mode, in_buf, ib, iP, ic, ob, oP, oc, wo, int(f[13]) if len(f) > 13 else 0,
                    f[14] if len(f) > 14 else "std", int(f[15]) if len(f) > 15 else 0)
@@ -176,7 +176,7 @@ def pack_weights(kind, w, b, cin_store, n_pad, as_float=False):
 def golden_layer(kind, x, w, b, mode=1):
     """Reference for one layer on a (H, H, Cin_store) float32 map of already-bf16 values: bf16 weights/bias, float64 accumulate, + bias, table SiLU (mode 1) or identity (mode 0), bf16 out.
     kind 't' = 3x3 stride 1 pad 1, 's' = 3x3 stride 2 pad 1, 'p' = 1x1. x may carry zero pad channels beyond the weight's Cin. Returns (Ho, Ho, Cout)."""
-    h, cin_store = x.shape[0], x.shape[2]
+    h, _cin_store = x.shape[0], x.shape[2]
     cout, cin = w.shape[0], w.shape[1]
     wb = bf16(w).astype(np.float64)
     xb = x[:, :, :cin].astype(np.float64)
