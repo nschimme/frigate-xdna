@@ -1,0 +1,13 @@
+# XDNA1 (Ryzen AI "Phoenix"/"Hawk Point") NPU userspace, from distro-signed packages only.
+# No kernel module, firmware or source build: the host's in-kernel amdxdna driver is used.
+FROM docker.io/library/ubuntu:26.04
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libxrt-npu2 libxrt-utils-npu python3-xrt python3 pciutils kmod \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/detector
+COPY scripts/xdna/check_env.sh scripts/xdna/check_env.sh
+
+CMD ["scripts/xdna/check_env.sh"]
