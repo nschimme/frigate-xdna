@@ -54,7 +54,7 @@ extern "C" {
 // the same micro-tile order as acc. rows is a multiple of 4.
 void mm_bias_silu_bf16(const float *__restrict acc,
                        const bfloat16 *__restrict btile,
-                       bfloat16 *__restrict out, int32_t rows) {
+                       bfloat16 *__restrict out, int32_t rows, int32_t mode) {
   event0();
   aie::set_rounding(aie::rounding_mode::conv_even); // as the stock epilogue's build does (set_rounding_conv_even)
   alignas(32) float bias_lane[8][16];
@@ -65,17 +65,30 @@ void mm_bias_silu_bf16(const float *__restrict acc,
   for (int nb = 0; nb < 8; nb++)
     bv[nb] = aie::load_v<16>(bias_lane[nb]);
   const int groups = rows * 32 / 128; // 8 micro-tiles (16 elements) per group
-  for (int g = 0; g < groups; g++)
-    chess_prepare_for_pipelining chess_loop_range(2, ) {
+  if (mode == 0) { // identity: bias + bf16 (head logits)
+    for (int g = 0; g < groups; g++)
+      chess_prepare_for_pipelining chess_loop_range(2, ) {
 #pragma unroll
-      for (int nb = 0; nb < 8; nb++) {
-        aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
-        aie::vector<float, 16> y = silu_lut(x);
-        aie::accum<accfloat, 16> o;
-        o.from_vector(y);
-        aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
+        for (int nb = 0; nb < 8; nb++) {
+          aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
+          aie::accum<accfloat, 16> o;
+          o.from_vector(x);
+          aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
+        }
       }
-    }
+  } else {
+    for (int g = 0; g < groups; g++)
+      chess_prepare_for_pipelining chess_loop_range(2, ) {
+#pragma unroll
+        for (int nb = 0; nb < 8; nb++) {
+          aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
+          aie::vector<float, 16> y = silu_lut(x);
+          aie::accum<accfloat, 16> o;
+          o.from_vector(y);
+          aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
+        }
+      }
+  }
   event1();
 }
 

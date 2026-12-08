@@ -521,15 +521,41 @@ Warning-free at **m=64 and m=128**, so the f32 accumulator + tanh table + stack 
 | m=64 | 317 us/layer | **284 us/layer** (f32 accumulate avoids bf16 round trips; epilogue hidden) |
 | m=128 | 168 us/layer | 250 us/layer (+82 us: ~5.0 ns per output element per core, the table loop is not software-pipelined) |
 Re-derived frame estimate (padded output elements 24.1 M at m=64, 26.9 M at m=128): **~25 ms at m=64** (epilogue add-on ~0) vs ~28.5 ms at m=128 (+8.4 ms
-epilogue), so **m=64 is the tile to use** unless the epilogue loop is pipelined (the stock kernel's delayed-store trick) or made cheaper. Still excludes: the 3x3 tap
+epilogue), so m=64 looked like the tile at the time (SUPERSEDED: the real-table measurement below shows m=128 is faster) unless the epilogue loop is pipelined (the stock kernel's delayed-store trick) or made cheaper. Still excludes: the 3x3 tap
 walk (+10-15%), re-zeroing, stride-2 copies (~1.4 ms), Add/Concat/pool work, host input path, and any Add-in-epilogue; extrapolated from one shape.
 
+### Measured: the real 139-layer table with the epilogue core (timing only; `whole_array_table_epi.py`, `bench_table_epi.py`)
+| tile | instruction stream | frame p50 / p95 | fps | host CPU / dispatch |
+|---|---|---|---|---|
+| m=64 | 1.58 MB | 25.48 / 26.39 ms | 39 | 174 us (0.68% of wall) |
+| **m=128** | **0.95 MB** | **22.63 / 23.63 ms** | **44** | 170 us (0.75%) |
+(GEMM-only floors measured earlier: 24.96 ms at m=64 and 20.10 ms at m=128, so the epilogue costs +0.5 ms and +2.5 ms on the real shapes.) This corrects the
+extrapolation above (which predicted ~25 vs ~28.5 ms): **m=128 is the tile**. Warning-free; layers >= 1 still read a scratch region (timing only). Still excludes the
+3x3 tap walk (+10-15%), re-zeroing, stride-2 / resize copies, Add / Concat / pool work and the host input path.
+
+### Identity mode, repeated-run checks
+Per-layer `mode` through `rtp[2]` (1 = bias + SiLU, 0 = bias + bf16 only) selects the kernel path; 6 head convs need mode 0 (box/cls logits). Hardware (m=128, 4 layers
+[SiLU, SiLU, identity, SiLU], M=1024): warning-free, per-layer error 2.1e-3 / 2.8e-3 / **9.6e-5 (identity)** / 3.3e-3; **600 fixed-input runs, 0 readback mismatches**; 30
+changing-input runs worst 6.3e-3; `xrt-smi` healthy. The mode is not yet wired into the table generator / `make_table.py`.
+
+### DMA channel budget (read from the NPU1 target model, `tools/xdna1` scripts inline above)
+Each shim tile has **2 MM2S + 2 S2MM** DMA channels, and IRON/XRT expose at most **4 columns** (a fifth is rejected: "n_cols must be in 1..4" for NPU1). The GEMM design uses
+per column A fill + B fill (both MM2S) and one C drain (S2MM), so **no column has a free MM2S** while the GEMM fifos are resident. Consequences:
+- The strided zero-write for border re-zeroing and the parity-plane / re-layout / resize copies cannot share the GEMM dispatch's shim DMAs (the earlier copy tests had the shim to
+  themselves). Re-zeroing must therefore move into the epilogue: core row i handles m-tile `row_step*4 + i`; from the loop counter, the worker's row and RTPs (Wp, H*Wp, tiles per row
+  step) the kernel computes each tile's absolute flat row and zeroes rows with `r mod Wp in {0, Wp-1}` or `r >= H*Wp` (one 16-lane mask per 4-row micro-block). Not yet built.
+- Stride-2 plane/re-layout copies (4 convs x 2) and the 2 resizes would run as separate small dispatches (~10 copy dispatches + ~11 GEMM segments per frame, ~21 dispatches; at ~60-100 us of
+  host CPU each that is ~1.3-2 ms per frame, ~4-6% of a core at 30 fps) or on the CPU (~4.5 MB of strided copies per frame). Not yet built or measured as a segmented pipeline,
+  including the cost of switching hw contexts between the GEMM and copy designs.
+### Hazard noted for pad-tile skipping
+A is broadcast across a row's four columns (every worker in a row consumes the same `A_l2l1_fifos[row]`): a column that skips pad tiles via a per-core tile count must still acquire and
+release those A tiles or the whole row blocks, and its B walk must drop the same tiles; the alternative is draining pad-only tiles into a scratch sink region.
+
 ### Remaining
-1. Generator: per-layer table reading `alloc_table.json` (pitch, channel slots), A walks with pixel pitch, the 3x3 tap path with the epilogue core, active-tile mask for
-   pad tiles (drain pad-only tiles into a scratch sink or per-core tile counts via RTP), re-zero writes (one strided zero-write per layer from a DDR zero buffer
-   plus a spill write), residual Add input, SPPF/AvgPool special cases.
-2. Pair test on hardware: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, re-zero, taps through the arena) against the emulator's golden tensors;
-   the slotted narrow producer separately.
-3. Optionally pipeline the epilogue loop (m=128 then becomes competitive: GEMM floor 20 ms).
-4. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks.
-5. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).
+1. Pair test on hardware: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, taps through the arena) against the emulator's golden tensors, using the in-epilogue
+   re-zero; the slotted narrow producer separately.
+2. In-epilogue re-zero (row mask from loop counter + RTPs), mode wiring in the table generator, per-layer table reading `alloc_table.json` (pitch, slots, strided A walks), active-tile
+   mask / scratch sink for pad tiles, residual Add input, SPPF / AvgPool special cases.
+3. Decide the stride-2 / resize copy strategy by measuring a segmented pipeline (GEMM segments + copy dispatches) for host CPU and context-switch cost.
+4. Pipeline the epilogue loop (stock `mm_lut_rows` delayed store) to recover more of the 2.5 ms at m=128.
+5. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks; native layer-0 input path (Cin=4 parity planes).

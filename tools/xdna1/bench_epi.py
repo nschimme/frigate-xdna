@@ -1,7 +1,9 @@
 import sys, time, numpy as np, pyxrt
 xb, ib = sys.argv[1], sys.argv[2]; M, K = int(sys.argv[3]), int(sys.argv[4]); Ns = [int(x) for x in sys.argv[5].split(",")]
 NRUN = int(sys.argv[6]) if len(sys.argv) > 6 else 50
+MODES = [int(v) for v in sys.argv[7].split(',')] if len(sys.argv) > 7 else None
 L = len(Ns); Ks = [K] + Ns[:-1]
+MODES = MODES or [1] * L
 T = np.load("/work/silu/silu_sigtable.npy")
 dev = pyxrt.device(0); x = pyxrt.xclbin(xb); dev.register_xclbin(x)
 ctx = pyxrt.hw_context(dev, x.get_uuid()); k = pyxrt.kernel(ctx, x.get_kernels()[0].get_name())
@@ -33,7 +35,7 @@ prev = bfr(A0); off = 0; worst = []
 for l in range(L):
     dev_out = frombf(raw[off:off + M * Ns[l]]).reshape(M, Ns[l]); off += M * Ns[l]
     z = prev.astype(np.float64) @ bfr(Ws[l]).astype(np.float64) + bfr(Bs[l]).astype(np.float64)
-    ref = silu_npu(z.astype(np.float32))
+    ref = silu_npu(z.astype(np.float32)) if MODES[l] else bfr(z.astype(np.float32))
     e = np.abs(dev_out - ref); worst.append((float(e.max() / (np.abs(ref).max() + 1e-9)), float(e.mean()), float((e <= 2 * np.maximum(np.abs(ref) * 2.0 ** -8, 1e-3)).mean())))
     prev = dev_out
 print("per layer: max rel err (to max |ref|) / mean abs err / frac within ~1 bf16 step (+1e-3):", " | ".join(f"{a:.1e} / {b:.1e} / {c:.3f}" for a, b, c in worst))
@@ -41,3 +43,25 @@ t = []
 for _ in range(NRUN):
     a = time.perf_counter(); r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait(); t.append(time.perf_counter() - a)
 print(f"L={L} chain with fused bias+SiLU epilogue: sync p50 {np.percentile(t,50)*1e6:.0f} us = {np.percentile(t,50)*1e6/L:.0f} us/layer; insts {ins.nbytes} B")
+
+# repeated-run checks: bitwise determinism with fixed inputs, then changing inputs verified layer by layer
+bad = 0
+first = raw.copy()
+for i in range(NRUN * 6):
+    r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait()
+    if i % 5 == 0:
+        bC.sync(S.XCL_BO_SYNC_BO_FROM_DEVICE)
+        if not np.array_equal(np.frombuffer(bC.read(szC, 0), dtype=np.uint16), first): bad += 1
+print(f"determinism: {NRUN*6} runs (readback every 5th): mismatches {bad}")
+worst = 0.0
+for it in range(30):
+    A1 = (rng.standard_normal((M, K)) * 0.7).astype(np.float32)
+    bA.write(tobf(A1).tobytes(), 0); bA.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)
+    r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait(); bC.sync(S.XCL_BO_SYNC_BO_FROM_DEVICE)
+    rw = np.frombuffer(bC.read(szC, 0), dtype=np.uint16); prev = bfr(A1); off = 0
+    for l in range(L):
+        d_out = frombf(rw[off:off + M * Ns[l]]).reshape(M, Ns[l]); off += M * Ns[l]
+        z = prev.astype(np.float64) @ bfr(Ws[l]).astype(np.float64) + bfr(Bs[l]).astype(np.float64)
+        ref = silu_npu(z.astype(np.float32)) if MODES[l] else bfr(z.astype(np.float32))
+        worst = max(worst, float(np.abs(d_out - ref).max() / (np.abs(ref).max() + 1e-9))); prev = d_out
+print(f"changing inputs: 30 runs, worst per-layer rel err {worst:.1e}")

@@ -147,6 +147,7 @@ def whole_array_chain(
     M: CompileTime[int],
     K: CompileTime[int],
     ns: CompileTime[str],
+    modes: CompileTime[str] = "",
     m: CompileTime[int],
     k: CompileTime[int],
     n: CompileTime[int],
@@ -162,6 +163,7 @@ def whole_array_chain(
     (M x N_l); the last layer's output is the last region of ACT.
     """
     Ns = [int(x) for x in ns.split(",")]
+    Modes = [int(x) for x in modes.split(",")] if modes else [1] * len(Ns)
     L = len(Ns)
     Ks = [K] + Ns[:-1]
     n_aie_rows = 4
@@ -183,7 +185,7 @@ def whole_array_chain(
     _b_ty = np.ndarray[(k * n,), np.dtype[dtype_in]]
     _o_ty = np.ndarray[(m * n,), np.dtype[dtype_out]]
     epi_kernel = _make_extern(
-        "mm_bias_silu_bf16", _lut, [_acc_ty, _b_ty, _o_ty, np.int32],
+        "mm_bias_silu_bf16", _lut, [_acc_ty, _b_ty, _o_ty, np.int32, np.int32],
         compile_flags=[f'-DAIE_LUT_KERNEL_SOURCE="{EPI_SRC}"', f"-I{_runtime_lib_include()}", f"-I{_lut.parent.parent}"],
     )
     r, s, t = matmul_kernel.mac_dims
@@ -205,7 +207,7 @@ def whole_array_chain(
     A_l1_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
     B_l1_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
     C_l1_ty = np.ndarray[(m, n), np.dtype[dtype_out]]
-    rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
+    rtp_ty = np.ndarray[(3,), np.dtype[np.int32]]
 
     # Shim -> memtile -> core fifos: A per row, B per column, C per [row][col].
     A_l3l2_fifos: list[ObjectFifo] = []
@@ -267,6 +269,7 @@ def whole_array_chain(
             barrier.wait_for_value(1)
             k_iters = rtp[0]
             n_tiles = rtp[1]
+            mode = rtp[2]
             barrier.release_with_value(1)
             for _ in range_(n_tiles):
                 zero(acc)
@@ -278,7 +281,7 @@ def whole_array_chain(
                     in_b.release(1)
                 bias_tile = in_b.acquire(1)      # the extra B tile of the output tile's K sweep: row 0 = bias
                 elem_out = out_c.acquire(1)
-                epi(acc, bias_tile, elem_out, m)
+                epi(acc, bias_tile, elem_out, m, mode)
                 in_b.release(1)
                 out_c.release(1)
 
@@ -313,6 +316,7 @@ def whole_array_chain(
                 for col in range(n_aie_cols):
                     rtps[row][col][0] = Ks[l] // k
                     rtps[row][col][1] = (M // m) * (Ns[l] // n) // n_aie_cores
+                    rtps[row][col][2] = Modes[l]
                     barriers[row][col].set(1)
             tA = tile_matrices(M, Ks[l], Ns[l], m, k, n, n_aie_cols, False, False)
             tB = tile_matrices(M, Ks[l] + 32, Ns[l], m, k, n, n_aie_cols, False, False)
@@ -341,6 +345,7 @@ def _make_argparser():
     p.add_argument("-M", type=int, default=512)
     p.add_argument("-K", type=int, default=128)
     p.add_argument("--ns", type=str, default="128,128")
+    p.add_argument("--modes", type=str, default="")
     p.add_argument("-m", type=int, default=32)
     p.add_argument("-k", type=int, default=32)
     p.add_argument("-n", type=int, default=32)
@@ -360,7 +365,7 @@ def _compile_kwargs(opts):
         A=mk((opts.M, opts.K), di),
         W=mk((sum((Ks[j] + 32) * Ns[j] for j in range(len(Ns))),), di),
         ACT=mk((sum(opts.M * Ns[j] for j in range(len(Ns))),), do),
-        M=opts.M, K=opts.K, ns=opts.ns, m=opts.m, k=opts.k, n=opts.n,
+        M=opts.M, K=opts.K, ns=opts.ns, modes=opts.modes, m=opts.m, k=opts.k, n=opts.n,
         n_aie_cols=opts.n_aie_cols, wait_ab=opts.wait_ab,
     )
 
