@@ -568,11 +568,29 @@ A 3x3 tap walk must repeat the whole [dy0, dy1, dy2] sweep per n-pass (R = N_pad
 3R fills per block overrun the 16-BD budget. Only **2 of the 89 3x3 layers** have R > 1 (both stride-2: N=192 and N=256, R=2); 7 1x1 layers have R = 2 (the plain walk's repeat handles those).
 Plan: split those 2 layers into R table entries of N=128 writing adjacent channel ranges (one extra A read each on tiny deep layers).
 
+### Pair test on NPU1: two chained 3x3 layers with the epilogue core and the in-kernel border mask (`tools/xdna1/kernels/conv3x3_pair.py`, `bench_pair.py`)
+Design (m=128, 4 columns, A from 4 shims, pipeline depth 3): a 40x40x128 -> 128 3x3 layer feeding a second 3x3 layer through the arena. Maps are flat zero-bordered
+(H+2)x(W+2) regions with pixel pitch 128 (O = 87, 3990 pixels per map, M_pad = 2048 = 4 x 512, i.e. **BLK = 512**); layer 0 reads a host-prepared map from buffer A, layer 1 reads
+layer 0's arena region, both through the three-fill-per-row-block tap walk (offset `Cin*(O - 2 + (dy-1)*Wp + blk*m)`, sizes (3*Cin/32, m, 32), strides (32, Cin, 1)); drains are the
+standard C tiles rebased to `region + Cin*(O-1)`. Weights (9*Cin + 32) x N with the bias tile appended; bf16 in/out, fp32 accumulate, table SiLU.
+**Border / garbage / spill re-zero is in the epilogue kernel**: `mm_bias_silu_bf16(acc, bias_tile, out, rows, mode, tile_idx, core_row, rn, wp, hwp, mask_on)`; the core passes its
+`range_` loop index, its (compile-time) core row and per-layer RTPs `[k_iters, n_tiles, mode, rn, wp, hwp, mask_on]`; the kernel computes the tile's first absolute row
+`r0 = (tile_idx / rn) * 4*rows + core_row * rows` and zeroes every row with `r % wp in {0, wp-1}` or `r >= hwp` (one 16-lane mask per 4-row micro-block, via `aie::select`).
+Results (`timeout`-wrapped, `xrt-smi` healthy after): warning-free compile (34.6 KB instructions);
+- layer 0 / layer 1 max rel err over all 1600 data pixels: **3.9e-3 / 1.9e-3** (image-edge pixels 3.9e-3 / 9.6e-4, interior 3.9e-3 / 1.9e-3), against a float64 CPU 3x3 conv of the
+  bf16 inputs + the table-SiLU model (layer 1's reference is fed by the device's layer-0 output);
+- **0 non-zero values at any border, garbage or spill position** of both output maps (including guards), so the mask reproduces the zero borders the next 3x3 consumer needs;
+- 100 runs from a zeroed arena, full-arena bitwise compare: 0 mismatches; 20 changing-input runs: worst 4.4e-3, 0 non-zero border values;
+- 1357 us for the two layers (679 us/layer, ~0.89 TOPS at M=2048, K=1152).
+This is the first hardware run of the complete per-layer mechanism: tap walk + fp32 accumulate + bias tile + table SiLU + bf16 + in-epilogue re-zero, chained through the arena.
+Not yet covered: the emulator's golden tensors regenerated with BLK = 512 (this test used a direct CPU conv), a slotted narrow producer (pitch > C, tile-granular drain), a layer with C_out = 48,
+N_pad > 128 (R-way split), stride-2 / resize / pool / Add / Concat on hardware in the same dispatch, and the full table with taps.
+
 ### Remaining
-1. Pair test on hardware at **m=128**: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, taps through the arena), border re-zero in the epilogue; regenerate the emulator's golden
-   tensors and alloc table with BLK=512 first (spill can reach 511 rows, so guards/offsets must match the hardware buffers), derive the tile -> core order for the mask from the C drain taps, pass
-   R, Wp and H*Wp as RTPs, make the consumer a 3x3 so border pixels exercise the mask, and add the repeated-run checks. Slotted narrow producer separately.
-2. Table generator: modes (identity for 6 head convs), in-epilogue re-zero, `alloc_table.json` (pitch, slots, strided A walks), active-tile mask / scratch sink for pad tiles (A is broadcast across a row's
-   four columns; a skipping column must still acquire/release those A tiles), residual Add input, SPPF / AvgPool special cases, in-dispatch stride-2 / resize copies on columns 2-3 with `a_shims = 2`.
+1. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair's tensors against the emulator's golden ones; test a slotted narrow producer feeding a 3x3 slot reader
+   (the `/m/model.2` case) and a 48-channel layer (pitch 64 with zero weight rows).
+2. Table generator: per-layer modes (identity for the 6 head convs), taps + mask in the table path, `alloc_table.json` (pitch, slots, strided A walks), active-tile mask / scratch sink for pad
+   tiles (A is broadcast across a row's four columns; a skipping column must still acquire/release those A tiles), residual Add input, SPPF / AvgPool special cases, in-dispatch stride-2 /
+   resize copies on columns 2-3 with `a_shims = 2` (checking BD / channel budgets with the tap walk's three fills), 2 stride-2 3x3 layers split into R N=128 entries.
 3. Pipeline the epilogue loop (stock `mm_lut_rows` delayed store) to recover part of the 2.5 ms at m=128.
 4. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks; native layer-0 input path (Cin=4 parity planes).

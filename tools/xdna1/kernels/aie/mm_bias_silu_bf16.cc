@@ -47,14 +47,31 @@ static inline aie::vector<float, 16> silu_lut(aie::vector<float, 16> x) {
   return mul_split(xs, sig);
 }
 
+// Row validity for the border re-zero: flat output row r = (data row y) * wp + x + 1; rows with r % wp in {0, wp - 1}
+// (the left / right border columns) and r >= hwp (bottom border + spill) must be zero for the next 3x3 consumer.
+static inline aie::mask<16> row_mask(int32_t r_first, int32_t wp, int32_t hwp, int32_t mask_on) {
+  alignas(64) int32_t lanes[16];
+  for (int i = 0; i < 4; i++) {
+    int32_t r = r_first + i;
+    int32_t c = r % wp;
+    int32_t valid = (!mask_on) || (c != 0 && c != wp - 1 && r < hwp);
+    for (int j = 0; j < 4; j++)
+      lanes[i * 4 + j] = valid;
+  }
+  return aie::neq(aie::load_v<16>(lanes), aie::zeros<int32_t, 16>());
+}
+
 extern "C" {
 
-// acc: rows x 32 f32 in 4x4 micro-tile order (what the AIE2 bf16 matmul leaves); btile: the 32x32 bf16 bias tile in
-// the matmul's B micro-tile order (row 0 = bias; element bias[c] sits at (c / 4) * 32 + c % 4); out: rows x 32 bf16 in
-// the same micro-tile order as acc. rows is a multiple of 4.
+// acc: rows x 32 f32 in 4x4 micro-tile order; btile: 32x32 bf16 bias tile in the matmul's B micro-tile order (row 0 =
+// bias; bias[c] at (c / 4) * 32 + c % 4); out: rows x 32 bf16, same micro-tile order. mode 1 = bias + SiLU, 0 = bias only.
+// Border re-zero: this tile's first absolute flat row is r0 = (tile_idx / rn) * 4 * rows + core_row * rows (core row i of
+// a column handles rows [i * rows, (i + 1) * rows) of each 4 * rows row block; rn = n-passes per column).
 void mm_bias_silu_bf16(const float *__restrict acc,
                        const bfloat16 *__restrict btile,
-                       bfloat16 *__restrict out, int32_t rows, int32_t mode) {
+                       bfloat16 *__restrict out, int32_t rows, int32_t mode,
+                       int32_t tile_idx, int32_t core_row, int32_t rn,
+                       int32_t wp, int32_t hwp, int32_t mask_on) {
   event0();
   aie::set_rounding(aie::rounding_mode::conv_even); // as the stock epilogue's build does (set_rounding_conv_even)
   alignas(32) float bias_lane[8][16];
@@ -64,30 +81,27 @@ void mm_bias_silu_bf16(const float *__restrict acc,
   aie::vector<float, 16> bv[8];
   for (int nb = 0; nb < 8; nb++)
     bv[nb] = aie::load_v<16>(bias_lane[nb]);
-  const int groups = rows * 32 / 128; // 8 micro-tiles (16 elements) per group
-  if (mode == 0) { // identity: bias + bf16 (head logits)
-    for (int g = 0; g < groups; g++)
-      chess_prepare_for_pipelining chess_loop_range(2, ) {
-#pragma unroll
-        for (int nb = 0; nb < 8; nb++) {
-          aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
-          aie::accum<accfloat, 16> o;
-          o.from_vector(x);
-          aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
-        }
+  const int32_t r0 = (tile_idx / rn) * 4 * rows + core_row * rows;
+  const int groups = rows * 32 / 128; // 8 micro-tiles (16 elements) per group = 4 rows
+  const aie::vector<float, 16> zero_f = aie::zeros<float, 16>();
+  for (int g = 0; g < groups; g++) {
+    aie::mask<16> mk = row_mask(r0 + 4 * g, wp, hwp, mask_on);
+    if (mode == 0) {
+      for (int nb = 0; nb < 8; nb++) {
+        aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
+        aie::accum<accfloat, 16> o;
+        o.from_vector(aie::select(zero_f, x, mk));
+        aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
       }
-  } else {
-    for (int g = 0; g < groups; g++)
-      chess_prepare_for_pipelining chess_loop_range(2, ) {
-#pragma unroll
-        for (int nb = 0; nb < 8; nb++) {
-          aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
-          aie::vector<float, 16> y = silu_lut(x);
-          aie::accum<accfloat, 16> o;
-          o.from_vector(y);
-          aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
-        }
+    } else {
+      for (int nb = 0; nb < 8; nb++) {
+        aie::vector<float, 16> x = aie::add(aie::load_v<16>(acc + (g * 8 + nb) * 16), bv[nb]);
+        aie::vector<float, 16> y = silu_lut(x);
+        aie::accum<accfloat, 16> o;
+        o.from_vector(aie::select(zero_f, y, mk));
+        aie::store_v(out + (g * 8 + nb) * 16, o.to_vector<bfloat16>());
       }
+    }
   }
   event1();
 }
