@@ -305,9 +305,30 @@ Per-layer cost scaling (chained, m=64, wait_ab=1): K=N=128 layers: M=256 -> 59 u
 354 us (1.37x) at 1.49 TOPS effective; K=N=256 costs 220 us. So per-layer time is dominated by rows (M), not by
 K or N: small 1x1 layers sit on a per-row floor, large layers are efficient.
 
-### Frame estimate (`tools/xdna1/frame_est2.py`; provisional)
+### Frame estimate (`tools/xdna1/frame_est2.py`; fitted, SUPERSEDED by the measured table below)
 `t_layer = 26 us + 0.13 us x M_pad(256) x f(K*N)` with f = 1 + 0.045 x (K*N/16384 - 1), over all 139 convs of
 the target model: **~29 ms/frame (~34 fps) of chained NPU time**, M_pad=1792 layers 14.0 ms, 6400 4.4 ms, 25600
 3.4 ms, 512 5.2 ms, 256 2.1 ms. Caveats: f(K*N) is extrapolated from one data point; excludes SiLU epilogue,
 3x3 tap overhead, non-conv ops (Add, Concat, Resize, pools) and fp32 accumulation; 3x3 layers are 81 of the 139.
 The assumed gate (>= 30 inf/s, < 5% of a core) is therefore plausible again, not established.
+
+## Measured: the model's real layer table in one dispatch (`whole_array_table.py`, `make_table.py`, `bench_table.py`)
+The generator now takes a per-layer table `M:K:N,...` (each layer has its own M; layer 0 reads buffer A, later
+layers read an ACT scratch region, every layer writes the ACT output region; weights packed in W; three buffers
+total). `make_table.py` derives the table from the ONNX with the padded-width layout (M = H x (W+2) rounded to
+the m*4 row block; K = Cin x kh x kw dense, 3x3 as K = 9*Cin, grouped convs as dense block-diagonal; N padded to
+128). Dummy data, bf16 -> bf16, warning-free, 139 layers, one dispatch, output nonzero, readbacks identical:
+
+| tile (m,k,n) | instruction stream | padded GFLOP | frame time p50 / p95 | fps | host CPU / dispatch | effective |
+|---|---|---|---|---|---|---|
+| 64, 32, 32 | 1.58 MB | 14.1 | 24.96 / 26.46 ms | 40 | 200 us (0.8% of wall) | 0.57 TOPS |
+| **128**, 32, 32 | 0.95 MB | 16.6 | **20.10 / 22.80 ms** | **~50** | 206 us (1.0% of wall) | 0.83 TOPS |
+
+(Re-verification of the uniform chain generator: 1000 runs at L=16 and 600 runs at L=140, 0 readback mismatches.)
+
+What this does and does not include: it times the GEMM-shaped table (3x3 layers as K = 9*Cin GEMMs reading a pre-built
+A operand of the same byte volume as per-tap reads), with bf16 accumulation and bf16 output. It does **not** include:
+the 3x3 shifted-tap A walk (one more descriptor dimension), fp32 accumulation + SiLU epilogue + border masking, the
+non-conv ops (Add 32, Concat 25, Slice/Split 14, Resize 2, pools 6, which become offsets or small kernels), stride-2
+layers' special handling, the first layer's Cin=3 and the NCHW f32 -> padded HWC bf16 conversion. So ~20-25 ms is a
+floor for the conv part, not the frame time; the assumed gate (>= 30 fps, < 5% of a core) remains plausible.
