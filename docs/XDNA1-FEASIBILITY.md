@@ -746,8 +746,14 @@ the grouped convs as dense block-diagonal weights, the consumers of residual Add
 20x20 1x1 4.6 ms, 10x10 1x1 3.3 ms, 80x80 layers ~4 ms (5 layers); slowest single layers are the 80x80 3x3 / stride-2 ones (~1 ms). Overall that is **roughly 35-38 ms per frame (~26-28 fps)** unless the small-M layers are tuned; at levels 20 and 10 each layer is one tile per core and costs ~170-250 us net, which looks latency-bound (awaited A/B fills, one K loop per core)
 rather than bandwidth-bound; ideas to test: removing the per-fill waits where safe, fewer/larger layers per segment, smaller tiles at small levels.
 
+### The whole frame on hardware: 7 NPU segments + CPU host passes (`build_segments.sh`, `run_frame_hw.py`)
+The plan's 7 segments are built from the one 140-entry table (`--segment a:b`, one shared xclbin, instruction streams 5.8-489 KB, all warning-free). `run_frame_hw.py` runs a frame as: layer 0 on the CPU, then for each plan step either a CPU host pass (parity-plane splits with the fused AvgPool, max-pools, resizes) on the
+arena or one NPU segment dispatch (one hw_context, one xclbin, a different instruction stream per segment), then decodes the head from the six head-conv outputs with ORT and compares detections with ORT fp32. **8 real frames: 9/9 reference detections matched (IoU > 0.5), IoU mean 0.998 / min 0.995, |score delta| mean 0.004 / max 0.010, device healthy
+afterwards.** Device time per frame (sum of the seven segment medians): **31.1 ms** = 3.59 (layers 0-4, the 80x80 level) + 6.43 (5-27) + 3.54 (28-51) + 3.81 (52-76) + 0.43 (77) + 4.18 (78-105) + 9.08 ms (106-139, the 40x40 neck and head); this agrees with the 29.6-33.4 ms fused estimate from the per-layer timings.
+This Python harness is not optimized (it converts and copies the whole 31.7 MB arena around every host pass: ~612 ms of host time per frame), so it demonstrates correctness and NPU time, not host CPU cost.
+
 ### Remaining
-1. Chain mode on hardware per segment (7 segments, 140 layers, real weights, host passes between), then the whole frame as 7 dispatches with host passes through the mapped buffer; compare detections with ORT on a few frames.
-2. Layer 0 on the NPU (Cin = 4 parity planes, one 32-element chunk per dy, zero weight rows, K = 96) and native host passes (input conversion, plane splits with the fused AvgPool, max-pool, resize, head decode), timed with small C programs.
-3. Tune the slow levels (see above); extend the SiLU sweep to +-128 (the golden assumes exact SiLU outside the measured table).
-4. A runnable sidecar: the frigate-xdna manager provides protocol, cache and tests; the XDNA1 worker and compile backend (this plan + executor) remain to be wired in. `a_shims = 2` and the in-dispatch copy fifo are shelved.
+1. A native executor for the host side: input conversion and layer 0 (Cin = 4 parity planes; on the NPU or native), the plane splits with the fused AvgPool, max-pool, resize and head decode working on the mapped buffer with range syncs only (target ~1-3 ms of CPU per frame); measure the real frame latency and CPU per frame.
+2. Layer 0 on the NPU (one 32-element chunk per dy, zero weight rows, K = 96) to take its ~3 ms off the host.
+3. Tuning of the slow levels (40x40 3x3 layers 15 ms, 20x20 3x3 9.6 ms): awaited A/B fills, one K loop per core at small M; extend the SiLU sweep to +-128 (the golden assumes exact SiLU outside the measured table).
+4. A runnable sidecar: the frigate-xdna manager provides the Frigate-facing protocol, cache and tests; wire this plan, executor and weights into its worker and compile backend (the NPU1 target profile, packing weights at prepare time, the segment streams as artifacts). `a_shims = 2` and the in-dispatch copy fifo are shelved.
