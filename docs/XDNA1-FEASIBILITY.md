@@ -752,8 +752,13 @@ arena or one NPU segment dispatch (one hw_context, one xclbin, a different instr
 afterwards.** Device time per frame (sum of the seven segment medians): **31.1 ms** = 3.59 (layers 0-4, the 80x80 level) + 6.43 (5-27) + 3.54 (28-51) + 3.81 (52-76) + 0.43 (77) + 4.18 (78-105) + 9.08 ms (106-139, the 40x40 neck and head); this agrees with the 29.6-33.4 ms fused estimate from the per-layer timings.
 This Python harness is not optimized (it converts and copies the whole 31.7 MB arena around every host pass: ~612 ms of host time per frame), so it demonstrates correctness and NPU time, not host CPU cost.
 
+### Host side on a mapped buffer (`run_frame_fast.py`)
+The same 7-segment frame, but the arena lives in one mapped buffer and each host pass converts (bf16 <-> fp32) and range-syncs only the regions it reads and writes. **8 frames: 9/9 detections, IoU 0.998 (unchanged). Median per frame: device 32.0 ms | all host passes + syncs + head readback 15.7 ms (plain numpy, unoptimized) |
+layer 0 on the CPU 25 ms (numpy fp64 loop) | layer-0 push 1.1 ms** (was 612 ms of host time with whole-arena copies). So today ~74 ms/frame wall with ~41 ms of CPU work in Python/numpy; layer 0 is the largest remaining host item, so moving it onto the NPU (one more stride-2 layer, ~3 ms device) is the next step and would leave
+roughly device 35 ms + ~16 ms host passes (numpy; a native implementation should be several times cheaper).
+
 ### Remaining
-1. A native executor for the host side: input conversion and layer 0 (Cin = 4 parity planes; on the NPU or native), the plane splits with the fused AvgPool, max-pool, resize and head decode working on the mapped buffer with range syncs only (target ~1-3 ms of CPU per frame); measure the real frame latency and CPU per frame.
-2. Layer 0 on the NPU (one 32-element chunk per dy, zero weight rows, K = 96) to take its ~3 ms off the host.
-3. Tuning of the slow levels (40x40 3x3 layers 15 ms, 20x20 3x3 9.6 ms): awaited A/B fills, one K loop per core at small M; extend the SiLU sweep to +-128 (the golden assumes exact SiLU outside the measured table).
-4. A runnable sidecar: the frigate-xdna manager provides the Frigate-facing protocol, cache and tests; wire this plan, executor and weights into its worker and compile backend (the NPU1 target profile, packing weights at prepare time, the segment streams as artifacts). `a_shims = 2` and the in-dispatch copy fifo are shelved.
+1. Layer 0 on the NPU (Cin = 4 parity planes, one 32-element chunk per dy, zero weight rows, K = 96) plus the host-side input conversion into the planes.
+2. Native (C) host passes: plane splits with the fused AvgPool, max-pool, resize, head decode; target a few ms of CPU per frame; then measure real latency and CPU against the 4-thread ORT baseline (15.4 ms, ~4 cores busy).
+3. Tuning of the slow levels (40x40 3x3 layers 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
+4. A runnable sidecar: wire this plan, executor and weights into the frigate-xdna manager's worker and compile backend (NPU1 target profile, weights packed at prepare time, segment streams as artifacts). `a_shims = 2` and the in-dispatch copy fifo are shelved.
