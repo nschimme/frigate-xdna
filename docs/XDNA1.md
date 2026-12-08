@@ -201,6 +201,22 @@ The scripts read `MODELS` (`/models`), `IMAGES` (`/images`), `WORK` (`/work`), `
 images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a person
 (`BENCH_IMAGE`). Hardware-free tests run on the host with `make test`.
 
+## Decode semantics across backends
+
+Both backends return Frigate's `[20, 6]` rows `[class_id, score, y1, x1, y2, x2]`, descending score,
+class-aware NMS (SPEC 7.1). They differ in three edge cases. **No change is pending**: the vendor
+side is the soak-tested worker and changing it needs renewed binary review; the xdna1 side is pinned
+by `tests/contract/test_decode_semantics.py`.
+
+| | xdna1 (`hp_decode_dfl_heads`, `decode_yolo_raw`) | vendor (`native/src/postprocess_yolo.cpp`) |
+|---|---|---|
+| Score at exactly the threshold | rejected (`>`) | kept (`>=`) |
+| Boxes outside the image | not clamped | clamped to [0, 1] |
+| NaN/Inf in the model output | `ValueError`, request fails | rejected earlier in `main.cpp` (`DEVICE_FAULT`), so the decode's zero-out is unreachable |
+
+`postproc.py` (`infer()`, class-agnostic, 0.4/0.4) is only used by `eval_native_hw.py` and the
+benchmarks; the serving worker calls `infer_detections()` only.
+
 ## Behaviour to know
 
 - **Idle wake-up:** the NPU autosuspends after 5 s idle; the first request after
