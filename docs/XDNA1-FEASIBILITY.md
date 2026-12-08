@@ -494,10 +494,24 @@ check above passes for this graph.
 The earlier head-tensor error jump (1.1e-1 on two frames) does not show up in detections; the table SiLU is accurate enough for the kernel.
 (Reference = the fp32 model's own detections, not ground truth.)
 
+### Fused bias + SiLU + bf16 epilogue kernel (`tools/xdna1/kernels/aie/mm_bias_silu_bf16.cc`, `epi_test.py`)
+Derived from mlir-aie's `mm_activation_epilogue.cc` (Apache-2.0 with LLVM exception; header kept). One kernel call per output tile:
+`mm_bias_silu_bf16(acc f32 [rows x 32], btile bf16 [32x32 B micro-tile order], out bf16 [rows x 32], rows)`; it reads the f32 accumulator in the
+matmul's 4x4 micro-tile order (C L1 order: p = mb*128 + nb*16 + r*4 + t, column = nb*4 + t), gets the bias row **from the extra B tile in the
+matmul's B micro-tile order** (`bias[c]` at index `(c/4)*32 + c%4`, from `stream_dims.B = [4, 8, 8, 4] / [256, 4, 32, 1]`), adds it per 16-lane
+micro-tile (8 fixed lane patterns), applies the table SiLU, and stores bf16 in the same micro-tile order so the existing C drain walk
+(`stream_dims.C`) works unchanged. Built through the LUT path (`common/lut_kernel.cc` + `-DAIE_LUT_KERNEL_SOURCE`), standalone single-core design,
+run on NPU1 (both tile heights, `timeout`-wrapped, `xrt-smi` healthy afterwards):
+- Zero bias vs the example's measured NPU SiLU rounded to bf16 (rows = 64 and 128, 2048 / 4096 sweep points): **100% exact bf16 match** (needs
+  `aie::set_rounding(conv_even)` in the kernel; without it only 76% matched and 3.4% differed by more than one step).
+- With a random bias row in B-tile order vs the table model: 100% within one bf16 step for |x| <= 23.5 (max abs 0.03 / 0.016).
+- Not yet measured: kernel cycles per tile (the stock kernel software-pipelines the table loop with a delayed store; mine is the plain loop), the
+  tanh table's L1 footprint inside the full core, and the m=128 L1 total (A 2x8 KB + B 2x2 KB + f32 acc 16 KB + bf16 out 2x8 KB = 52 KB + stack +
+  table) which needs the integrated core.
+
 ### Remaining before / with the epilogue core
-1. Epilogue core: one fused kernel from `mm_silu_lut` (f32 accumulator in, bias from an extra B tile, table SiLU, bf16 store to the output
-   fifo; no in-place pass and no separate cast). Compile at m=128 to see whether the tanh table + stack fit L1 (else m=64); the matmul writes its f32
-   accumulator to a local buffer, not a fifo. Walk tile counts must match core acquires exactly (bias tile = one extra B acquire per output tile).
+1. Integrate: core = matmul into a local f32 accumulator Buffer (not a fifo) -> one extra B acquire (bias tile) -> `mm_bias_silu_bf16` into the bf16 output
+   fifo; compile at m=128 (else m=64); walk tile counts must match core acquires exactly (bias tile = +1 B acquire per output tile; weights blob K+32).
 2. Re-zero: one strided zero-write per layer from a zero buffer in DDR (`[H+1, 2, C]` strides `[Wp*P, P, 1]` for the adjacent right/left borders
    plus a contiguous spill write); strided DDR->DDR is proven.
 3. Pad tiles: skipped drains with cores still computing would deadlock on fifo backpressure; drain pad-only tiles into a scratch sink or give each core
