@@ -40,7 +40,7 @@ import argparse
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # tools/xdna1 (plan.py)
-from plan import geo as plan_geo  # single source of truth for the map geometry
+import plan as plan_mod  # single source of truth: geometry, address walks, static checks
 from pathlib import Path
 from typing import NamedTuple
 
@@ -166,26 +166,11 @@ def unified(
     emulate_bf16_mmul_with_bfp16: CompileTime[bool] = False,
     use_chess: CompileTime[bool] = False,
 ):
-    """Per-layer table 'kind:H:Cin:N:mode:in_buf:in_base:in_P:in_c0:out_base:out_P:out_c0:w_off' joined by commas.
-
-    kind 't' = 3x3 tap layer (K = 9*Cin), 'p' = 1x1 (K = Cin); maps are square H x H with Wp = H + 2 and the standard guards;
-    in_buf 0 = buffer A, 1 = ACT. Nothing about the table reaches the core program: it only shapes the runtime sequence.
-    """
-    LY = []
-    for spec in layers.split(","):
-        f = spec.split(":")
-        kind = f[0]; H_, Cin_, N_, mode_, inbuf = int(f[1]), int(f[2]), int(f[3]), int(f[4]), int(f[5])
-        lay = f[14] if len(f) > 14 else "std"
-        Hlev = H_ // 2 if kind == "s" else H_
-        g_ = plan_geo(Hlev, lay)
-        blk_rows = 4 * m
-        hwp_ = Hlev * g_["Wp"]
-        M_ = -(-hwp_ // blk_rows) * blk_rows
-        LY.append(dict(kind=kind, H=H_, Hlev=Hlev, Cin=Cin_, N=N_, mode=mode_, inbuf=inbuf, ib=int(f[6]), iP=int(f[7]), ic=int(f[8]),
-                       ob=int(f[9]), oP=int(f[10]), oc=int(f[11]), wo=int(f[12]), Nreal=(int(f[13]) if len(f) > 13 else N_),
-                       ib2=(int(f[15]) if len(f) > 15 else 0), lay=lay, hwp=hwp_, M=M_, Wp_in=H_ + 2, **g_,
-                       K=(9 * Cin_ if kind in ("t", "s") else Cin_)))
-    L = len(LY)
+    """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p'); every address walk comes from plan.a_walks / plan.c_walks,
+    the same functions the static checks run, so what is checked is what is emitted. Nothing about the table reaches the core program."""
+    assert k == 32 and n == 32, "the walks in plan.py assume 32-wide k and n tiles"
+    SP = [plan_mod.LayerSpec.from_str(spec) for spec in layers.split(",")]
+    L = len(SP)
     n_aie_rows = 4
     n_aie_cores = n_aie_rows * n_aie_cols
     fifo_depth = 2
@@ -216,12 +201,12 @@ def unified(
     assert m % r == 0 and k % s == 0 and n % t == 0
     dev = iron.get_current_device()
     assert dev is not None
-    for ly in LY:
-        assert ly["Cin"] % k == 0 and ly["N"] % (n * n_aie_cols) == 0, ly
-        if ly["kind"] in ("t", "s"):
-            assert ly["N"] // (n * n_aie_cols) == 1, "3x3 tap layers need a single n-pass (split wider layers into N=128 entries)"
-        if ly["kind"] == "s":
-            assert ly["lay"] == "shr" and ly["H"] % 2 == 0, "stride-2 layers write a shared-border output and need an even input size"
+    for sp in SP:
+        assert sp.Cin % k == 0 and sp.N % (n * n_aie_cols) == 0, sp
+        if sp.kind in ("t", "s"):
+            assert sp.N // (n * n_aie_cols) == 1, "3x3 layers need a single n-pass (split wider layers into N=128 entries)"
+        errs = plan_mod.check_layer(sp, m, A_elems0, ACT_elems, sink_base, n_aie_cols, a_shims)
+        assert not errs, (sp.to_str(), errs[:3])
 
     A_l2_ty = np.ndarray[(m * k * n_A_tiles_per_shim,), np.dtype[dtype_in]]
     B_l2_ty = np.ndarray[(k * n,), np.dtype[dtype_in]]
@@ -344,63 +329,40 @@ def unified(
 
     seg0, seg1 = (int(v) for v in segment.split(":")) if segment else (0, L)
 
-    seg0, seg1 = (int(v) for v in segment.split(":")) if segment else (0, L)
-
     def sequence(A, W, ACT, A_hs, B_hs, C_hs):
         for l in range(seg0, seg1):
-            ly = LY[l]
-            Wp_, O_, M_, Cin_, N_ = ly["Wp"], ly["O"], ly["M"], ly["Cin"], ly["N"]
-            q0_ = O_ + ly["q0off"]
-            R = N_ // (n * n_aie_cols)
+            sp = SP[l]
+            Lg = plan_mod.layer_geo(sp, m)
+            M_ = Lg["M"]
+            R = sp.N // (n * n_aie_cols)
             for row in range(n_aie_rows):
                 for col in range(n_aie_cols):
-                    rtps[row][col][0] = ly["K"] // k
-                    rtps[row][col][1] = (M_ // m) * (N_ // n) // n_aie_cores
-                    rtps[row][col][2] = ly["mode"]
+                    rtps[row][col][0] = sp.K // k
+                    rtps[row][col][1] = (M_ // m) * (sp.N // n) // n_aie_cores
+                    rtps[row][col][2] = sp.mode
                     rtps[row][col][3] = R
-                    rtps[row][col][4] = Wp_
-                    rtps[row][col][5] = ly["hwp"]
+                    rtps[row][col][4] = Lg["Wp"]
+                    rtps[row][col][5] = Lg["hwp"]
                     rtps[row][col][6] = mask_on
-                    rtps[row][col][7] = ly["clo"]
-                    rtps[row][col][8] = ly["chi"]
+                    rtps[row][col][7] = Lg["clo"]
+                    rtps[row][col][8] = Lg["chi"]
                     barriers[row][col].set(1)
-            tA = tile_matrices(M_, ly["K"], N_, m, k, n, n_aie_cols, False, False, a_shims)
-            tB = tile_matrices(M_, ly["K"] + 32, N_, m, k, n, n_aie_cols, False, False, a_shims)
+            tA = tile_matrices(M_, sp.K, sp.N, m, k, n, n_aie_cols, False, False, a_shims)
+            tB = tile_matrices(M_, sp.K + 32, sp.N, m, k, n, n_aie_cols, False, False, a_shims)
             tilings = Tilings(tA.A, tB.B, tA.C)
             n_blocks = M_ // m // n_aie_rows
+            src, src_n = (A, A_elems0) if sp.in_buf == 0 else (ACT, ACT_elems)
             for row, tg in TaskGroup.pipelined(n_blocks, depth=3):
                 for tensor, col, tap in step_transfers(tilings, row, n_aie_cols, a_shims):
                     if tensor == "C":
-                        # n-tile of pass j in this column covers channels [(j * cols + col) * n, +n): passes entirely past Nreal are padding
-                        jr = sum(1 for j in range(R) if (j * n_aie_cols + col) * n < ly["Nreal"])
-                        base_row = ly["ob"] + ly["oP"] * (q0_ + row * n_aie_rows * m) + ly["oc"] + col * n
-                        if jr > 0:
-                            C_hs[col].drain(ACT, tap=_checked(ACT_elems, base_row, (jr, n_aie_rows * m, n), (n * n_aie_cols, ly["oP"], 1)), wait=True, group=tg)
-                        if jr < R:   # pad-only tiles go to a scratch sink so the cores never see backpressure
-                            C_hs[col].drain(ACT, tap=_checked(ACT_elems, sink_base, (R - jr, n_aie_rows * m, n), (n_aie_rows * m * n, n, 1)), wait=True, group=tg)
+                        for off, sizes, strides, _sink in plan_mod.c_walks(sp, m, row, col, sink_base, n, n_aie_cols):
+                            C_hs[col].drain(ACT, tap=_checked(ACT_elems, off, sizes, strides), wait=True, group=tg)
                     elif tensor == "A":
                         blk = row * n_shim_mem_A + col
-                        rows_per = m * n_A_tiles_per_shim
-                        src, src_n = (A, A_elems0) if ly["inbuf"] == 0 else (ACT, ACT_elems)
-                        P_a, base_a, c0_a = ly["iP"], ly["ib"], ly["ic"]
-                        if ly["kind"] == "t":
-                            for dy in range(3):
-                                atap = _checked(src_n, base_a + P_a * (q0_ + (dy - 1) * Wp_ - 1 + blk * rows_per) + c0_a,
-                                                (3, Cin_ // k, rows_per, k), (P_a, k, P_a, 1))
-                                A_hs[col].fill(src, tap=atap, wait=True, group=tg)
-                        elif ly["kind"] == "s":
-                            # stride 2 from parity planes: dy = 0 -> O' plane at 2r, dy = 1 -> E plane at 2r, dy = 2 -> O' plane at 2r + Wp_in; 2 pixels per output row
-                            for dy in range(3):
-                                plane = ly["ib"] if dy == 1 else ly["ib2"]
-                                atap = _checked(src_n, plane + P_a * (2 * blk * rows_per + (ly["Wp_in"] if dy == 2 else 0)) + c0_a,
-                                                (3, Cin_ // k, rows_per, k), (P_a, k, 2 * P_a, 1))
-                                A_hs[col].fill(src, tap=atap, wait=True, group=tg)
-                        else:
-                            off = base_a + P_a * (q0_ + blk * rows_per) + c0_a
-                            sizes, strides = ((R, Cin_ // k, rows_per, k), (0, k, P_a, 1)) if R > 1 else ((Cin_ // k, rows_per, k), (k, P_a, 1))
+                        for off, sizes, strides in plan_mod.a_walks(sp, m, blk, m * n_A_tiles_per_shim):
                             A_hs[col].fill(src, tap=_checked(src_n, off, sizes, strides), wait=True, group=tg)
                     else:
-                        B_hs[col].fill(W, tap=_rebase(tap, W_elems, ly["wo"]), wait=True, group=tg)
+                        B_hs[col].fill(W, tap=_rebase(tap, W_elems, sp.w_off), wait=True, group=tg)
 
     rt = Runtime(sequence, [A, W, ACT, A_prods, B_prods, C_conses])
     return Program(dev, rt, workers=flat_workers).resolve_program()

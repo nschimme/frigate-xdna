@@ -156,7 +156,7 @@ def silu_npu(z):
     return bf16(np.where(_SIG_HAVE[cell], z * _SIG[cell], exact))
 
 
-def pack_weights(kind, w, b, cin_store, n_pad):
+def pack_weights(kind, w, b, cin_store, n_pad, as_float=False):
     """Pack one conv layer for the epilogue core: ONNX weights (Cout, Cin, kh, kw) -> a ((K + 32) x n_pad) bf16 matrix, K = 9 * cin_store ('t', 's') or cin_store ('p');
     rows are [dy][dx][c] (c < cin_store, zero rows for padded channels), columns >= Cout are zero, row K is the bias, rows K+1..K+31 are zero. Returns uint16 bits, flat."""
     cout, cin = w.shape[0], w.shape[1]
@@ -168,6 +168,8 @@ def pack_weights(kind, w, b, cin_store, n_pad):
         wt = w[:, :, dy, dx] if taps == 9 else w[:, :, 0, 0]           # (Cout, Cin)
         mat[t * cin_store: t * cin_store + cin, :cout] = wt.T
     mat[K, :cout] = b
+    if as_float:
+        return mat
     return bf16_bits(mat).reshape(-1)
 
 
@@ -194,3 +196,84 @@ def golden_layer(kind, x, w, b, mode=1):
     out = out + bf16(b).astype(np.float64)
     out = out.astype(np.float32)
     return silu_npu(out) if mode else bf16(out)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Walk construction: the generator and the static checks both call these, so what is checked is exactly what is emitted.
+# ----------------------------------------------------------------------------------------------------------------------
+N_ROWS = 4  # core rows per column
+
+
+def layer_geo(sp, m):
+    """Per-layer addressing facts derived from a LayerSpec (output level geometry, row blocks, input plane pitch for stride-2)."""
+    g = geo(sp.level, sp.lay)
+    hwp = sp.level * g["Wp"]
+    M = -(-hwp // (N_ROWS * m)) * (N_ROWS * m)
+    return dict(g, hwp=hwp, M=M, q0=g["O"] + g["q0off"], Wp_in=sp.H + 2)
+
+
+def a_walks(sp, m, blk, rows_per):
+    """The shim fills of one A row group (`blk` counts groups of rows_per = m * rows_per/m output rows): list of (offset, sizes, strides) in elements of the source buffer.
+    't': one fill per dy, dx outer; 's': one fill per dy from the odd/even parity planes; 'p': one fill (repeated for R n-passes)."""
+    L = layer_geo(sp, m)
+    P, base, c0, cin = sp.in_P, sp.in_base, sp.in_c0, sp.Cin
+    if sp.kind == "t":
+        return [(base + P * (L["q0"] + (dy - 1) * L["Wp"] - 1 + blk * rows_per) + c0, (3, cin // 32, rows_per, 32), (P, 32, P, 1)) for dy in range(3)]
+    if sp.kind == "s":
+        out = []
+        for dy in range(3):
+            plane = sp.in_base if dy == 1 else sp.ib2
+            out.append((plane + P * (2 * blk * rows_per + (L["Wp_in"] if dy == 2 else 0)) + c0, (3, cin // 32, rows_per, 32), (P, 32, 2 * P, 1)))
+        return out
+    R = sp.N // 128
+    off = base + P * (L["q0"] + blk * rows_per) + c0
+    return [(off, (R, cin // 32, rows_per, 32), (0, 32, P, 1))] if R > 1 else [(off, (cin // 32, rows_per, 32), (32, P, 1))]
+
+
+def c_walks(sp, m, row, col, sink_base, n=32, cols=4):
+    """The shim drains of one (row step, column): list of (offset, sizes, strides, is_sink). Passes whose n-tile starts at or past Nreal are padding and go to the sink."""
+    L = layer_geo(sp, m)
+    R = sp.N // (n * cols)
+    jr = sum(1 for j in range(R) if (j * cols + col) * n < sp.Nreal)
+    out = []
+    if jr > 0:
+        out.append((sp.out_base + sp.out_P * (L["q0"] + row * N_ROWS * m) + sp.out_c0 + col * n, (jr, N_ROWS * m, n), (n * cols, sp.out_P, 1), False))
+    if jr < R:
+        out.append((sink_base, (R - jr, N_ROWS * m, n), (N_ROWS * m * n, n, 1), True))
+    return out
+
+
+def walk_bounds(offset, sizes, strides):
+    """(lowest, highest) element touched by a walk."""
+    lo = offset + sum(min(0, (sz - 1) * st) for sz, st in zip(sizes, strides))
+    hi = offset + sum(max(0, (sz - 1) * st) for sz, st in zip(sizes, strides))
+    return lo, hi
+
+
+def check_layer(sp, m, a_elems, act_elems, sink_base, n_cols=4, a_shims=4):
+    """Static legality of one layer's address walks (no hardware): every A walk and every C drain (real and sink) stays inside its buffer, input channels fit the pitch,
+    the drained span (rounded up to whole 32-wide tiles) stays inside the output pitch, and the sink is large enough."""
+    errs = []
+    L = layer_geo(sp, m)
+    src_n = a_elems if sp.in_buf == 0 else act_elems
+    rows_per = m * (N_ROWS // a_shims)
+    if sp.in_c0 + sp.Cin > sp.in_P and sp.kind != "s":
+        errs.append(f"input channels [{sp.in_c0}, {sp.in_c0 + sp.Cin}) exceed pitch {sp.in_P}")
+    if sp.kind == "s" and sp.in_c0 + sp.Cin > sp.in_P:
+        errs.append("plane channels exceed the plane pitch")
+    for blk in range(L["M"] // rows_per):
+        for off, sizes, strides in a_walks(sp, m, blk, rows_per):
+            lo, hi = walk_bounds(off, sizes, strides)
+            if lo < 0 or hi >= src_n:
+                errs.append(f"A walk out of bounds: blk {blk} [{lo}, {hi}] vs {src_n}")
+                break
+    used_cols = -(-sp.Nreal // 32) * 32
+    if sp.out_c0 + used_cols > sp.out_P:
+        errs.append(f"drained span [{sp.out_c0}, {sp.out_c0 + used_cols}) exceeds output pitch {sp.out_P}")
+    for row in range(L["M"] // (N_ROWS * m)):
+        for col in range(n_cols):
+            for off, sizes, strides, is_sink in c_walks(sp, m, row, col, sink_base, 32, n_cols):
+                lo, hi = walk_bounds(off, sizes, strides)
+                if lo < 0 or hi >= act_elems:
+                    errs.append(f"C drain out of bounds: row {row} col {col} sink={is_sink} [{lo}, {hi}] vs {act_elems}")
+    return errs

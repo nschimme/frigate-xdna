@@ -1,0 +1,296 @@
+"""Whole-model planner: ONNX graph -> layer specs, regions, slots, packed weights, host passes and NPU segments, plus the static checks.
+
+Everything is on the shared-border layout ('shr'). A tensor is stored in a *slot*: a channel range [c0, c0 + width) of a region with pixel pitch P; width is its logical channels
+rounded up to 32 (pad channels are exact zeros). Concat and Add children are slots of their parent's region (concat: [a | b | ...], Add: [x | y] with duplicated weight rows for the
+consumers, since conv(x + y) = conv(x) + conv(y)); Slice/Split outputs are channel views of their source. `li` maps every stored channel to its logical channel (-1 = pad).
+"""
+import os
+import sys
+from dataclasses import dataclass, field
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plan  # noqa: E402
+
+up32 = lambda c: -(-c // 32) * 32
+up128 = lambda c: -(-c // 128) * 128
+LAY = "shr"
+
+
+@dataclass
+class Slot:
+    name: str
+    level: int
+    C: int
+    li: list            # stored -> logical channel (-1 pad)
+    region: str = ""
+    c0: int = 0
+
+
+@dataclass
+class Layer:
+    node: str
+    spec: "plan.LayerSpec"
+    w: np.ndarray       # stored weights (Cout_entry, Cin_store, kh, kw)
+    b: np.ndarray
+    out_tensor: str
+    entry: int = 0      # R-split entry index
+    out_off: int = 0    # first logical output channel of this entry
+
+
+@dataclass
+class HostPass:
+    kind: str           # 'input', 'planes', 'planes_avg', 'resize', 'maxpool'
+    src: str
+    dst: str
+    info: dict = field(default_factory=dict)
+
+
+class ModelPlan:
+    pass
+
+
+def _graph(model):
+    g = model.graph
+    from onnx import numpy_helper
+    init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+    shapes = {}
+    for v in list(g.value_info) + list(g.input) + list(g.output):
+        shapes[v.name] = [d.dim_value for d in v.type.tensor_type.shape.dim]
+    sig = {n.input[0]: n for n in g.node if n.op_type == "Sigmoid"}
+    silu = {}
+    for n in g.node:
+        if n.op_type == "Mul":
+            for a in n.input:
+                if a in sig and sig[a].output[0] in n.input:
+                    silu[a] = n.output[0]
+    skip = set()
+    for n in g.node:
+        if n.op_type == "Sigmoid" and n.input[0] in silu:
+            skip.add(n.name)
+        if n.op_type == "Mul" and any(a in silu for a in n.input):
+            skip.add(n.name)
+    return g, init, shapes, silu, skip
+
+
+def _dense(w, groups):
+    if groups == 1:
+        return w
+    cout, cg, kh, kw = w.shape
+    out = np.zeros((cout, cg * groups, kh, kw), w.dtype)
+    og = cout // groups
+    for gi in range(groups):
+        out[gi * og:(gi + 1) * og, gi * cg:(gi + 1) * cg] = w[gi * og:(gi + 1) * og]
+    return out
+
+
+def stored_weights(w_dense, li):
+    """(Cout, Cin_log, kh, kw) -> (Cout, len(li), kh, kw): each stored channel takes the weights of its logical channel (duplicated for Add sums), pad channels get zeros."""
+    out = np.zeros((w_dense.shape[0], len(li)) + w_dense.shape[2:], w_dense.dtype)
+    for i, l in enumerate(li):
+        if l >= 0:
+            out[:, i] = w_dense[:, l]
+    return out
+
+
+def build(model, m=128):
+    g, init, shapes, silu, skip = _graph(model)
+    P = ModelPlan()
+    nodes = [n for n in g.node if n.name not in skip and "/model.29/" not in n.name or (n.op_type == "Conv" and "/model.29/" in n.name)]
+    # ---- 1. stored channel maps (li) in graph order ----------------------------------------------------------
+    slots = {}            # tensor -> Slot
+    def level_of(t):
+        s = shapes.get(t)
+        return s[2] if s else 0
+    def mk(name, C, level):
+        slots[name] = Slot(name, level, C, list(range(C)) + [-1] * (up32(C) - C))
+    npu_convs, host_nodes = [], []
+    mk("images", 3, 320)
+    for n in nodes:
+        t = n.op_type
+        if t == "Conv":
+            w = init[n.input[1]]
+            if w.shape[0] == 1 and w.shape[1] == 16:
+                continue                                    # DFL expectation conv: CPU head
+            out = silu.get(n.output[0], n.output[0])
+            mk(out, w.shape[0], level_of(n.output[0]))
+            npu_convs.append(n)
+        elif t == "Add":
+            a, b2 = slots[n.input[0]], slots[n.input[1]]
+            s = Slot(n.output[0], a.level, a.C, a.li + b2.li); slots[n.output[0]] = s
+        elif t == "Concat":
+            li, off = [], 0
+            for i in n.input:
+                c = slots[i]; li += [(x + off if x >= 0 else -1) for x in c.li]; off += c.C
+            slots[n.output[0]] = Slot(n.output[0], slots[n.input[0]].level, off, li)
+        elif t in ("Slice", "Split"):
+            src = slots[n.input[0]]
+            if t == "Slice":
+                parts = [(n.output[0], int(init[n.input[1]][0]), int(init[n.input[2]][0]))]
+            else:
+                sizes = [int(v) for v in init[n.input[1]]]; acc = 0; parts = []
+                for o, sz in zip(n.output, sizes):
+                    parts.append((o, acc, acc + sz)); acc += sz
+            for o, s_, e_ in parts:
+                idx = [i for i, l in enumerate(src.li) if s_ <= l < e_]
+                assert idx and idx[-1] - idx[0] + 1 == len(idx) and idx[0] % 32 == 0, f"slice {o} of {src.name} is not a 32-aligned contiguous channel view"
+                slots[o] = Slot(o, src.level, e_ - s_, [src.li[i] - s_ for i in idx])
+                slots[o].region = "view:" + n.input[0]; slots[o].c0 = idx[0]
+        elif t in ("AveragePool", "MaxPool", "Resize"):
+            src = slots[n.input[0]]
+            lvl = level_of(n.output[0]) if t != "AveragePool" else src.level
+            mk(n.output[0], src.C, lvl if t != "AveragePool" else src.level)
+            host_nodes.append(n)
+    P.slots = slots
+    # ---- 2. slot assignment: concat / Add children live inside the parent's region -----------------------------
+    parents = [n for n in nodes if n.op_type in ("Concat", "Add")]
+    assign = {}           # tensor -> (root region tensor, c0)
+    copies = []
+    for n in reversed(parents):
+        out = n.output[0]
+        root, base = assign.get(out, (out, 0))
+        assign.setdefault(out, (root, base))
+        c = 0
+        for i in n.input:
+            s = slots[i]
+            target, c_t = i, c
+            if s.region.startswith("view:"):          # a slice child: its source owns the slot and the slice is a view of it
+                src_name = s.region[5:]
+                target, c_t = src_name, c - s.c0
+            if target in assign and assign[target] != (root, base + c_t):
+                copies.append((i, "already slotted elsewhere"))
+            else:
+                assign[target] = (root, base + c_t)
+            c += len(s.li)
+    P.copies = copies
+    # ---- 3. regions --------------------------------------------------------------------------------------------------
+    regions = {}
+    def region_for(t):
+        s = slots[t]
+        if t in assign: return assign[t]
+        return (t, 0)
+    for t, s in slots.items():
+        if s.region.startswith("view:"): continue
+        root, c0 = region_for(t)
+        s.region, s.c0 = root, c0
+    for t, s in slots.items():                              # resolve views to their source's slot
+        if s.region.startswith("view:"):
+            src = slots[s.region[5:]]
+            s.region, s.c0 = src.region, src.c0 + s.c0
+    for t, s in slots.items():
+        if t == "images": continue
+        r = regions.setdefault(s.region, dict(level=s.level, pitch=0, members=[]))
+        r["pitch"] = max(r["pitch"], s.c0 + len(s.li), up32(len(slots[s.region].li)) if s.region in slots else 0)
+        if not slots[t].region.startswith("view:") and t not in [x for x in ()]: r["members"].append(t)
+    # level of a region = the level of the root tensor
+    for rid, r in regions.items():
+        r["level"] = slots[rid].level if rid in slots else r["level"]
+    P.assign = assign; P.regions = regions
+    # ---- 4. arena: region bases, parity-plane regions, sink ------------------------------------------------------------
+    base = 0
+    for rid, r in regions.items():
+        if rid in slots and slots[rid].region == rid and any(h.output[0] == rid and h.op_type == "AveragePool" for h in host_nodes):
+            r["skip"] = True                               # AveragePool output: the host builds parity planes straight from its input, no region
+            continue
+        r["pix"] = plan.pix_count(r["level"], LAY, m)
+        r["base"] = base
+        base += r["pix"] * r["pitch"]
+    # ---- 5. layers, planes, host passes, steps -------------------------------------------------------------------------
+    layers, steps, planes, w_off = [], [], {}, 0
+    prod = {o: n for n in nodes for o in n.output}
+    first_conv = True
+    for n in nodes:
+        t = n.op_type
+        if t == "Conv" and n in npu_convs:
+            attrs = {a.name: a for a in n.attribute}
+            groups = attrs["group"].i if "group" in attrs else 1
+            stride = list(attrs["strides"].ints) if "strides" in attrs else [1, 1]
+            w, b = init[n.input[1]], init[n.input[2]]
+            kh = w.shape[2]
+            out = silu.get(n.output[0], n.output[0]); mode = 1 if n.output[0] in silu else 0
+            if first_conv and n.input[0] == "images":
+                first_conv = False
+                steps.append(("special", "layer0", n.name)); P.layer0 = dict(node=n.name, w=w, b=b, out=out)
+                continue
+            first_conv = False
+            kind = "p" if kh == 1 else ("s" if stride == [2, 2] else "t")
+            osl = slots[out]; orr = regions[osl.region]
+            wd = _dense(w, groups)
+            if kind == "s":
+                t_in = n.input[0]; avg = prod.get(t_in) is not None and prod[t_in].op_type == "AveragePool"
+                src_t = prod[t_in].input[0] if avg else t_in
+                isl = slots[src_t]; li = isl.li; Hin = isl.level
+                pl = plan.plane_pix(Hin, m)
+                planes[n.name] = dict(E=base, O=base + pl * len(li), pitch=len(li), pix=pl, src=src_t, avg=avg, level=Hin)
+                base += 2 * pl * len(li)
+                steps.append(("host", HostPass("planes_avg" if avg else "planes", src_t, n.name, planes[n.name])))
+                in_base, in_P, in_c0, ib2, lvl = planes[n.name]["E"], len(li), 0, planes[n.name]["O"], Hin
+            else:
+                isl = slots[n.input[0]]; li = isl.li; ir = regions[isl.region]
+                in_base, in_P, in_c0, ib2, lvl = ir["base"], ir["pitch"], isl.c0, 0, isl.level
+            sw = stored_weights(wd, li)
+            Cout = w.shape[0]
+            ents = [(0, Cout)] if kind == "p" else [(o, min(Cout, o + 128)) for o in range(0, Cout, 128)]
+            for e, (o0, o1) in enumerate(ents):
+                N = up128(o1 - o0) if kind == "p" else 128
+                spec = plan.LayerSpec(kind, lvl, len(li), N, mode, 1, in_base, in_P, in_c0, orr["base"], orr["pitch"], osl.c0 + o0, w_off, o1 - o0, LAY, ib2)
+                w_off += (spec.K + 32) * spec.N
+                layers.append(Layer(n.name, spec, sw[o0:o1], b[o0:o1], out, e, o0))
+                steps.append(("layer", len(layers) - 1))
+        elif t == "MaxPool" or t == "Resize":
+            steps.append(("host", HostPass("maxpool" if t == "MaxPool" else "resize", n.input[0], n.output[0], {})))
+    P.layers, P.steps, P.planes = layers, steps, planes
+    P.sink = base
+    P.sink_size = 4 * m * 32 * 2
+    P.act_elems = base + P.sink_size
+    P.w_elems = w_off
+    P.a_elems = 4096
+    P.m = m
+    # segments: runs of layers between host steps
+    segs, cur = [], []
+    for st in steps:
+        if st[0] == "layer": cur.append(st[1])
+        elif cur and st[0] in ("host", "special"):
+            segs.append((cur[0], cur[-1] + 1)); cur = []
+    if cur: segs.append((cur[0], cur[-1] + 1))
+    P.segments = segs
+    return P
+
+
+def table(P):
+    return plan.table_str([l.spec for l in P.layers])
+
+
+def check(P):
+    """Static, hardware-free checks of the whole plan. Returns a list of error strings (empty = OK)."""
+    errs = []
+    m = P.m
+    for i, l in enumerate(P.layers):
+        for e in plan.check_layer(l.spec, m, P.a_elems, P.act_elems, P.sink):
+            errs.append(f"layer {i} ({l.node}): {e}")
+        if l.spec.out_c0 + up32(l.spec.Nreal) > l.spec.out_P:
+            errs.append(f"layer {i}: drained span exceeds pitch")
+    # slots of different tensors in one region never overlap, and all fit the pitch
+    by_region = {}
+    for t, s in P.slots.items():
+        if t == "images": continue
+        by_region.setdefault(s.region, []).append((s.c0, s.c0 + len(s.li), t))
+    for rid, lst in by_region.items():
+        if rid not in P.regions or P.regions[rid].get("skip"): continue
+        pitch = P.regions[rid]["pitch"]
+        lst = sorted(lst)
+        for (a0, a1, ta), (b0, b1, tb) in zip(lst, lst[1:]):
+            if b0 < a1 and not _is_view(P, ta, tb):
+                errs.append(f"region {rid}: slots {ta} [{a0},{a1}) and {tb} [{b0},{b1}) overlap")
+        if lst[-1][1] > pitch:
+            errs.append(f"region {rid}: slot exceeds pitch {pitch}")
+    for n in P.steps:
+        pass
+    return errs
+
+
+def _is_view(P, ta, tb):
+    """A slice view sits inside its source's slot (identical or nested range): overlapping with its source is expected."""
+    sa, sb = P.slots[ta], P.slots[tb]
+    return True if (sa.region == sb.region and (sa.c0 <= sb.c0 and sb.c0 + len(sb.li) <= sa.c0 + len(sa.li) or sb.c0 <= sa.c0 and sa.c0 + len(sa.li) <= sb.c0 + len(sb.li))) else False
