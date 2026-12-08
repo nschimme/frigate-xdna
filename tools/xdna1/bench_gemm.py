@@ -34,3 +34,12 @@ else:
     c = np.frombuffer(raw, dtype=np.float32 if dout == "f32" else np.int32).reshape(M, N)
 err = np.abs(c - ref).max() / (np.abs(ref).max() + 1e-9)
 print(f"{din}->{dout} {M}x{K}x{N}: p50={p50*1e6:8.1f} us  {2*M*K*N/p50/1e12:6.3f} TOPS (incl. dispatch)  max rel err vs ref {err:.2e}")
+
+# queued burst: 140 back-to-back dispatches, one wait at the end (approximates per-layer cost when chained)
+def burst(K):
+    c0 = time.process_time(); a = time.perf_counter()
+    rs = [k(3, bi, ins.nbytes, bA, bB, bC) for _ in range(K)]
+    for r in rs: r.wait()
+    return (time.perf_counter()-a)/K, (time.process_time()-c0)/K
+bs = [burst(140) for _ in range(5)]
+print(f"    queued x140: {np.median([b[0] for b in bs])*1e6:8.1f} us/run  ({2*M*K*N/np.median([b[0] for b in bs])/1e12:5.3f} TOPS), process CPU {np.median([b[1] for b in bs])*1e6:6.1f} us/run")

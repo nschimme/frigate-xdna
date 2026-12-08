@@ -153,7 +153,29 @@ Narrow-N layers need a different mapping (split M across all columns, small N) t
 | 512 x 864 x 128 | 321 us | 1.3e-2 |
 | 6400 x 288 x 128 | 1140 us | 6.4e-3 |
 
-(Error is vs a bf16-truncated float reference, dominated by bf16 output rounding.) Each dispatch pays
-roughly 190-350 us on top of the compute, so layer-by-layer would be tens of ms and 140 host
-submissions per frame: **not viable**; the chained single-dispatch design (custom runtime sequence,
-HWC layout, SiLU epilogue, no host im2col) is the next experiment, with a narrow-N mapping.
+
+
+### Correction: bf16 error comes from bf16 accumulation, and the dispatch-cost attribution was wrong
+`whole_array`'s core zeroes the C tile and `matmul` accumulates into it across `K//32` calls, so with
+`dtype_out=bf16` the partial sums are stored back as bf16 between k-iterations. Error grows with K;
+with `dtype_out=f32` it is 3e-7 to 7e-7 at the same shapes, and the timing is unchanged:
+
+| padded M x K x N | bf16 out: err / sync / queued x140 | f32 out: err / sync / queued x140 | process CPU per queued run |
+|---|---|---|---|
+| 1664 x 1152 x 128 | 1.9e-2 / 535 / 440 us | 7e-7 / 548 / 445 us | 45-53 us |
+| 1664 x 288 x 128 | 8.1e-3 / 426 / 302 us | 3e-7 / 495 / 304 us | 39-41 us |
+| 512 x 448 x 128 | 1.0e-2 / 242 / 128 us | 4e-7 / 277 / 133 us | 29-35 us |
+| 512 x 864 x 128 | 1.3e-2 / 254 / 153 us | 5e-7 / 311 / 168 us | 31-33 us |
+| 6400 x 288 x 128 | 6.4e-3 / 1126 / 1000 us | 3e-7 / 1138 / 1004 us | 61-66 us |
+
+So the design needs an fp32 C accumulator with the bf16 conversion (and SiLU) in an epilogue; the
+CPU numerics emulation (fp32 accumulation, bf16 only at tensor boundaries) assumed exactly that.
+The per-layer cost is mostly shape inefficiency (0.40-1.1 TOPS padded at these shapes versus 1.28 at
+1024^3), not a fixed dispatch overhead: chaining removes the host round trip and CPU submissions,
+but not the per-shape inefficiency.
+
+### Frame estimate from queued per-layer costs (`tools/xdna1/frame_est.py`)
+Interpolating measured queued us/row by K (N scaled by padded/128) over all 139 convs: padded 12.5 GFLOP,
+**~33 ms/frame (~30 fps) of NPU time, before SiLU, layout and non-conv ops**. Right at the assumed
+gate, so both levers matter: a narrow-N mapping (reduce the 2.17x padding) and chaining (host CPU:
+140 submissions x ~45 us = ~6 ms of Python CPU per frame, ~19% of a core at 30 fps vs the <5% target).
