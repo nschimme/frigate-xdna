@@ -196,6 +196,7 @@ class Xdna1CompileJob:
                 rc = p.wait()
             finally:
                 timer.cancel()
+                p.stdout.close()
         except OSError as e:
             self.result = CompileResult(
                 1, error=f"cannot start compiler: {e}", wall_s=time.monotonic() - t0

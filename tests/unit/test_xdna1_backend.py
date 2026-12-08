@@ -1,0 +1,177 @@
+"""Hardware-free tests of the XDNA1 compile backend and its supervisor wiring.
+
+The compile script is replaced by a tiny stand-in so no toolchain is needed.
+"""
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+from frigate_xdna.compiler import xdna1
+
+FAKE_COMPILE = r"""
+import json, os, sys
+if sys.argv[1:] == ["--identity"]:
+    print(json.dumps({"recipe_config_sha256": "a" * 64, "payload_sha256": "b" * 64,
+                      "toolchain": "fake"}))
+    raise SystemExit(0)
+src, work, out = sys.argv[1:4]
+mode = open(src).read().strip()
+print(json.dumps({"phase": "PLANNING"}), flush=True)
+if mode == "fail":
+    print("boom: plan static check failed", flush=True)
+    raise SystemExit(1)
+if mode == "hang":
+    import time
+    time.sleep(60)
+os.makedirs(work, exist_ok=True)
+open(out, "wb").write(b"rai-bytes")
+print(json.dumps({"phase": "STREAM", "segment": [0, 1]}), flush=True)
+print(json.dumps({"phase": "DONE", "source_sha256": "c" * 64}), flush=True)
+"""
+
+
+def _tools_dir():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "compile_model.py")
+    with open(p, "w") as f:
+        f.write(FAKE_COMPILE)
+    return d
+
+
+def _drive(job, limit=20.0):
+    t0 = time.monotonic()
+    while job.poll(0.1) not in job.TERMINAL:
+        if time.monotonic() - t0 > limit:
+            raise AssertionError("job did not finish")
+        time.sleep(0.05)
+    return job.state
+
+
+class TestXdna1Backend(unittest.TestCase):
+    def setUp(self):
+        self.tools = _tools_dir()
+        self.work = tempfile.mkdtemp()
+        self.cfg = xdna1.Xdna1Config(tools_dir=self.tools, python=sys.executable)
+
+    def _job(self, mode, timeout_s=30.0):
+        src = os.path.join(self.work, f"src-{mode}.onnx")
+        with open(src, "w") as f:
+            f.write(mode)
+        return xdna1.Xdna1CompileJob(
+            source_sha256="s" * 64,
+            compile_key="k" * 64,
+            source_path=src,
+            workdir=os.path.join(self.work, f"w-{mode}"),
+            config=self.cfg,
+            timeout_s=timeout_s,
+        )
+
+    def test_config_from_env(self):
+        cfg = xdna1.Xdna1Config.from_env(
+            {
+                "FXDNA_XDNA1_TOOLS": "/t",
+                "FXDNA_XDNA1_PYTHON": "/p/python",
+                "FXDNA_XDNA1_JOBS": "2",
+                "FXDNA_XDNA1_LIBS": "/a:/b",
+            }
+        )
+        self.assertEqual(
+            (cfg.tools_dir, cfg.python, cfg.jobs, cfg.lib_dirs),
+            ("/t", "/p/python", 2, ("/a", "/b")),
+        )
+        self.assertEqual(cfg.worker_bin, "/t/fxdna-worker-xdna1")
+
+    def test_identity_comes_from_the_toolchain_interpreter(self):
+        ident = self.cfg.identity()
+        self.assertEqual(ident["recipe_id"], xdna1.RECIPE_ID)
+        self.assertEqual(ident["recipe_cfg"], "a" * 64)
+        self.assertEqual(ident["payload"], "b" * 64)
+        self.assertEqual(ident["target"], xdna1.TARGET_PROFILE)
+
+    def test_successful_compile_reaches_prepared_with_an_artifact(self):
+        job = self._job("ok")
+        self.assertEqual(_drive(job), "PREPARED")
+        self.assertTrue(job.result.rai_path.endswith("model.rai"))
+        with open(job.result.rai_path, "rb") as f:
+            self.assertEqual(f.read(), b"rai-bytes")
+        self.assertEqual(job.result.bf16_sha256, "c" * 64)
+        self.assertEqual(job.BACKEND_ID, xdna1.BACKEND_ID)
+
+    def test_failed_compile_reports_the_reason(self):
+        job = self._job("fail")
+        self.assertEqual(_drive(job), "COMPILE_FAILED")
+        self.assertIn("boom", job.result.error)
+        self.assertEqual(job.result.rai_path, "")
+
+    def test_timeout_kills_the_compiler_and_fails(self):
+        job = self._job("hang", timeout_s=1.0)
+        self.assertEqual(_drive(job), "COMPILE_FAILED")
+        self.assertEqual(job.result.returncode, 124)
+
+    def test_phase_follows_the_compiler_progress(self):
+        job = self._job("ok")
+        self.assertEqual(job.phase, "QUEUED")
+        _drive(job)
+        self.assertEqual(job.phase, "PREPARED")
+
+
+class TestSupervisorSelection(unittest.TestCase):
+    def test_env_selects_the_backend_and_its_cache_identity(self):
+        from frigate_xdna.config import load_config
+        from frigate_xdna.supervisor import Supervisor
+
+        tools = _tools_dir()
+        data = tempfile.mkdtemp()
+        old = {
+            k: os.environ.get(k)
+            for k in ("FXDNA_BACKEND", "FXDNA_XDNA1_TOOLS", "FXDNA_XDNA1_PYTHON")
+        }
+        os.environ.update(
+            FXDNA_BACKEND="xdna1",
+            FXDNA_XDNA1_TOOLS=tools,
+            FXDNA_XDNA1_PYTHON=sys.executable,
+        )
+        try:
+            sup = Supervisor(load_config({}), data_dir=data)
+            try:
+                self.assertEqual(sup.compiler_backend_id, xdna1.BACKEND_ID)
+                self.assertEqual(
+                    sup._worker_bin, os.path.join(tools, "fxdna-worker-xdna1")
+                )
+                self.assertEqual(sup._identity()["recipe_cfg"], "a" * 64)
+                job = sup._make_backend_job(
+                    source_sha256="s" * 64,
+                    compile_key="k" * 64,
+                    source_path=__file__,
+                    job_uuid="u",
+                )
+                self.assertIsInstance(job, xdna1.Xdna1CompileJob)
+            finally:
+                sup.stop()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_default_backend_keeps_the_vendor_identity(self):
+        from frigate_xdna import supervisor as sv
+        from frigate_xdna.config import load_config
+
+        data = tempfile.mkdtemp()
+        os.environ.pop("FXDNA_BACKEND", None)
+        sup = sv.Supervisor(load_config({}), data_dir=data)
+        try:
+            self.assertIsNone(sup.xdna1)
+            self.assertEqual(sup._identity()["recipe_id"], sv.RECIPE_ID)
+            self.assertEqual(sup._identity()["target"], sv.TARGET_PROFILE)
+        finally:
+            sup.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
