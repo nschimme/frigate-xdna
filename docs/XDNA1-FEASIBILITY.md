@@ -134,3 +134,26 @@ column count (`aie.iron.device`). Conv-as-GEMM needs im2col (3x3 expands K by 9)
 - Runtime-parameter / table-driven layer loop; usable NPU1 columns.
 - Context-switch cost between resident designs (A/B alternation was inconsistent).
 - A fused bf16 conv3x3 + SiLU block on NPU1 vs the CPU reference; then a bit-exact golden model.
+
+## whole_array on real layer shapes (bf16 -> bf16, tiles 32x32x32, 4 columns, one dispatch each)
+`whole_array.py` compiles only tile sizes, dtypes and column count into the xclbin; **M, K and N are
+runtime arguments** (the runtime sequence writes each core's trip counts into RTPs: `rtp[0] = K//k`,
+`rtp[1] = output tiles per core`). So one xclbin serves every layer shape, and chaining layers in one
+dispatch means writing a custom runtime sequence that issues several GEMMs.
+
+Constraints: M multiple of 128, K of 32, N of 128 (with 4 columns). Padding the model's layers to
+that gives **12.5 GFLOP instead of 5.76 (2.17x)**: 24 convs have N=32, 24 have N=48, 24+ have N=64/96.
+Narrow-N layers need a different mapping (split M across all columns, small N) to avoid 2-4x waste.
+
+| padded M x K x N | p50 incl. dispatch | rel. err vs ref |
+|---|---|---|
+| 1664 x 1152 x 128 | 731 us | 1.9e-2 |
+| 1664 x 288 x 128 | 407 us | 8.1e-3 |
+| 512 x 448 x 128 | 233 us | 1.0e-2 |
+| 512 x 864 x 128 | 321 us | 1.3e-2 |
+| 6400 x 288 x 128 | 1140 us | 6.4e-3 |
+
+(Error is vs a bf16-truncated float reference, dominated by bf16 output rounding.) Each dispatch pays
+roughly 190-350 us on top of the compute, so layer-by-layer would be tens of ms and 140 host
+submissions per frame: **not viable**; the chained single-dispatch design (custom runtime sequence,
+HWC layout, SiLU epilogue, no host im2col) is the next experiment, with a narrow-N mapping.

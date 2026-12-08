@@ -27,6 +27,10 @@ for _ in range(100):
     a = time.perf_counter(); run(); t.append(time.perf_counter()-a)
 t = np.array(t); p50 = np.percentile(t, 50)
 bC.sync(S.XCL_BO_SYNC_BO_FROM_DEVICE)
-c = np.frombuffer(bC.read(M*N*osz, 0), dtype=np.float32 if dout == "f32" else np.int32).reshape(M, N)
+raw = bC.read(M*N*osz, 0)
+if dout == "bf16":
+    c = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(M, N)
+else:
+    c = np.frombuffer(raw, dtype=np.float32 if dout == "f32" else np.int32).reshape(M, N)
 err = np.abs(c - ref).max() / (np.abs(ref).max() + 1e-9)
 print(f"{din}->{dout} {M}x{K}x{N}: p50={p50*1e6:8.1f} us  {2*M*K*N/p50/1e12:6.3f} TOPS (incl. dispatch)  max rel err vs ref {err:.2e}")
