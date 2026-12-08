@@ -509,15 +509,27 @@ run on NPU1 (both tile heights, `timeout`-wrapped, `xrt-smi` healthy afterwards)
   tanh table's L1 footprint inside the full core, and the m=128 L1 total (A 2x8 KB + B 2x2 KB + f32 acc 16 KB + bf16 out 2x8 KB = 52 KB + stack +
   table) which needs the integrated core.
 
-### Remaining before / with the epilogue core
-1. Integrate: core = matmul into a local f32 accumulator Buffer (not a fifo) -> one extra B acquire (bias tile) -> `mm_bias_silu_bf16` into the bf16 output
-   fifo; compile at m=128 (else m=64); walk tile counts must match core acquires exactly (bias tile = +1 B acquire per output tile; weights blob K+32).
-2. Re-zero: one strided zero-write per layer from a zero buffer in DDR (`[H+1, 2, C]` strides `[Wp*P, P, 1]` for the adjacent right/left borders
-   plus a contiguous spill write); strided DDR->DDR is proven.
-3. Pad tiles: skipped drains with cores still computing would deadlock on fifo backpressure; drain pad-only tiles into a scratch sink or give each core
-   its own tile count via RTP (no latency saving unless M is split across columns).
-4. Regenerate `alloc_table.json` with a BLK that matches the tile (512 rows for m=128). Pair test: a 3x3 producer into its own region feeding a 3x3
-   consumer (bias, SiLU, re-zero, taps chained through the arena); test the slotted narrow producer separately (its consumer at model.2 is a
-   special-case 3x3 slot reader). Wrap every hardware run in `timeout` and check `xrt-smi examine` afterwards; a timeout is an AGENTS.md stop condition.
-5. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing the generator's legality checks.
-6. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).
+### Epilogue core integrated and verified on NPU1 (`tools/xdna1/kernels/whole_array_epi.py`, `bench_epi.py`)
+Core per output tile: zero a local f32 accumulator `Buffer` -> `matmul` over K/32 (A, B) tile pairs into it -> **one extra B acquire** (the bias tile) ->
+`mm_bias_silu_bf16(acc, bias_tile, out_bf16_tile)` -> release. The weights blob per layer is (K+32) x N bf16 with row K = bias and rows K+1..K+31 zero, so the
+unchanged B walk (`tile_matrices(M, K+32, N)`, A and C over K) delivers the bias tile as the last tile of each n-tile's K sweep; rtp[0] stays K/k.
+Warning-free at **m=64 and m=128**, so the f32 accumulator + tanh table + stack fit L1 even at m=128. Hardware checks (`timeout`-wrapped, `xrt-smi` healthy):
+- 2 chained layers 512x128x128: per-layer max rel err 3.8e-3 / 2.9e-3, 100% of outputs within one bf16 step of the table-SiLU reference; same at both tile heights.
+- 8 chained layers 2048x128x128: every layer within 2.0e-3 .. 7e-3 (bf16 rounding), 100% within one step.
+| M=2048, K=N=128, L=8 | no epilogue (bf16 acc) | fused epilogue core |
+|---|---|---|
+| m=64 | 317 us/layer | **284 us/layer** (f32 accumulate avoids bf16 round trips; epilogue hidden) |
+| m=128 | 168 us/layer | 250 us/layer (+82 us: ~5.0 ns per output element per core, the table loop is not software-pipelined) |
+Re-derived frame estimate (padded output elements 24.1 M at m=64, 26.9 M at m=128): **~25 ms at m=64** (epilogue add-on ~0) vs ~28.5 ms at m=128 (+8.4 ms
+epilogue), so **m=64 is the tile to use** unless the epilogue loop is pipelined (the stock kernel's delayed-store trick) or made cheaper. Still excludes: the 3x3 tap
+walk (+10-15%), re-zeroing, stride-2 copies (~1.4 ms), Add/Concat/pool work, host input path, and any Add-in-epilogue; extrapolated from one shape.
+
+### Remaining
+1. Generator: per-layer table reading `alloc_table.json` (pitch, channel slots), A walks with pixel pitch, the 3x3 tap path with the epilogue core, active-tile mask for
+   pad tiles (drain pad-only tiles into a scratch sink or per-core tile counts via RTP), re-zero writes (one strided zero-write per layer from a DDR zero buffer
+   plus a spill write), residual Add input, SPPF/AvgPool special cases.
+2. Pair test on hardware: a 3x3 producer into its own region feeding a 3x3 consumer (bias, SiLU, re-zero, taps through the arena) against the emulator's golden tensors;
+   the slotted narrow producer separately.
+3. Optionally pipeline the epilogue loop (m=128 then becomes competitive: GEMM floor 20 ms).
+4. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks.
+5. Layer 0 host path in native code (input conversion straight into parity planes with Cin=4).

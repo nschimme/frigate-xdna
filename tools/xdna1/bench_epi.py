@@ -1,0 +1,43 @@
+import sys, time, numpy as np, pyxrt
+xb, ib = sys.argv[1], sys.argv[2]; M, K = int(sys.argv[3]), int(sys.argv[4]); Ns = [int(x) for x in sys.argv[5].split(",")]
+NRUN = int(sys.argv[6]) if len(sys.argv) > 6 else 50
+L = len(Ns); Ks = [K] + Ns[:-1]
+T = np.load("/work/silu/silu_sigtable.npy")
+dev = pyxrt.device(0); x = pyxrt.xclbin(xb); dev.register_xclbin(x)
+ctx = pyxrt.hw_context(dev, x.get_uuid()); k = pyxrt.kernel(ctx, x.get_kernels()[0].get_name())
+ins = np.fromfile(ib, dtype=np.uint8); S = pyxrt.xclBOSyncDirection
+bi = pyxrt.bo(dev, ins.nbytes, pyxrt.bo.cacheable, k.group_id(1)); bi.write(ins, 0); bi.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)
+tobf = lambda a: (np.ascontiguousarray(a, np.float32).view(np.uint32) + 0x7FFF + ((np.ascontiguousarray(a, np.float32).view(np.uint32) >> 16) & 1) >> 16).astype(np.uint16)
+frombf = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
+bfr = lambda a: frombf(tobf(a))
+rng = np.random.default_rng(0)
+Ws = [rng.standard_normal((Ks[l], Ns[l])).astype(np.float32) / np.sqrt(Ks[l]) for l in range(L)]
+Bs = [(rng.standard_normal(Ns[l]) * 0.5).astype(np.float32) for l in range(L)]
+blob = []
+for l in range(L):
+    mat = np.zeros((Ks[l] + 32, Ns[l]), np.float32); mat[:Ks[l]] = Ws[l]; mat[Ks[l]] = Bs[l]   # row K = bias, rows K+1..K+31 = 0
+    blob.append(tobf(mat).reshape(-1))
+blob = np.concatenate(blob)
+szA, szW, szC = M * K * 2, blob.size * 2, sum(M * n for n in Ns) * 2
+bA = pyxrt.bo(dev, szA, pyxrt.bo.host_only, k.group_id(3)); bW = pyxrt.bo(dev, szW, pyxrt.bo.host_only, k.group_id(4)); bC = pyxrt.bo(dev, szC, pyxrt.bo.host_only, k.group_id(5))
+bW.write(blob.tobytes(), 0); bW.sync(S.XCL_BO_SYNC_BO_TO_DEVICE); bC.write(bytes(szC), 0); bC.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)
+A0 = (rng.standard_normal((M, K)) * 0.7).astype(np.float32)
+bA.write(tobf(A0).tobytes(), 0); bA.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)
+r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait()
+bC.sync(S.XCL_BO_SYNC_BO_FROM_DEVICE); raw = np.frombuffer(bC.read(szC, 0), dtype=np.uint16)
+def silu_npu(z):
+    z = bfr(z) if False else z.astype(np.float32)
+    cell = (bfr(0.5 * z).view(np.uint32) >> 16).astype(np.int64)
+    return bfr(z * T[cell])
+prev = bfr(A0); off = 0; worst = []
+for l in range(L):
+    dev_out = frombf(raw[off:off + M * Ns[l]]).reshape(M, Ns[l]); off += M * Ns[l]
+    z = prev.astype(np.float64) @ bfr(Ws[l]).astype(np.float64) + bfr(Bs[l]).astype(np.float64)
+    ref = silu_npu(z.astype(np.float32))
+    e = np.abs(dev_out - ref); worst.append((float(e.max() / (np.abs(ref).max() + 1e-9)), float(e.mean()), float((e <= 2 * np.maximum(np.abs(ref) * 2.0 ** -8, 1e-3)).mean())))
+    prev = dev_out
+print("per layer: max rel err (to max |ref|) / mean abs err / frac within ~1 bf16 step (+1e-3):", " | ".join(f"{a:.1e} / {b:.1e} / {c:.3f}" for a, b, c in worst))
+t = []
+for _ in range(NRUN):
+    a = time.perf_counter(); r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait(); t.append(time.perf_counter() - a)
+print(f"L={L} chain with fused bias+SiLU epilogue: sync p50 {np.percentile(t,50)*1e6:.0f} us = {np.percentile(t,50)*1e6/L:.0f} us/layer; insts {ins.nbytes} B")
