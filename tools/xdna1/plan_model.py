@@ -294,3 +294,21 @@ def _is_view(P, ta, tb):
     """A slice view sits inside its source's slot (identical or nested range): overlapping with its source is expected."""
     sa, sb = P.slots[ta], P.slots[tb]
     return True if (sa.region == sb.region and (sa.c0 <= sb.c0 and sb.c0 + len(sb.li) <= sa.c0 + len(sa.li) or sb.c0 <= sa.c0 and sa.c0 + len(sa.li) <= sb.c0 + len(sb.li))) else False
+
+
+def generator_args(P):
+    return dict(layers=table(P), a_elems=P.a_elems, w_elems=P.w_elems, act_elems=P.act_elems, sink=P.sink)
+
+
+def weights_blob(P):
+    return np.concatenate([plan.pack_weights(l.spec.kind, l.w, l.b, l.spec.Cin, l.spec.N) for l in P.layers])
+
+
+if __name__ == "__main__":
+    import onnx
+    from onnx import shape_inference
+    P = build(shape_inference.infer_shapes(onnx.load(sys.argv[1])), 128)
+    errs = check(P)
+    assert not errs, errs[:5]
+    a = generator_args(P)
+    print(a["layers"], a["a_elems"], a["w_elems"], a["act_elems"], a["sink"])

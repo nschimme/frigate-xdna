@@ -1,0 +1,142 @@
+plan: 140 entries; arena 31.7 MB, weights 22.7 MB; image 000000000139.jpg; layers under test [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139]
+  L  0 [s] lvl  80 Cin   32 N  64    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     984 us min     941 us  ok
+  L  1 [p] lvl  80 Cin   64 N  64    mode 1 conv              : err 2.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     705 us min     640 us  ok
+  L  2 [t] lvl  80 Cin   32 N  32    mode 1 conv              : err 3.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     951 us min     914 us  ok
+  L  3 [t] lvl  80 Cin   32 N  32    mode 1 conv              : err 3.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50    1007 us min     925 us  ok
+  L  4 [p] lvl  80 Cin  128 N  64    mode 1 conv              : err 3.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     682 us min     650 us  ok
+  L  5 [s] lvl  40 Cin   64 N 128    mode 1 conv              : err 3.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     462 us min     444 us  ok
+  L  6 [p] lvl  40 Cin  128 N 128    mode 1 conv              : err 2.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     340 us min     326 us  ok
+  L  7 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 3.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     345 us min     326 us  ok
+  L  8 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 2.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     389 us min     300 us  ok
+  L  9 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 4.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     424 us min     377 us  ok
+  L 10 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     429 us min     395 us  ok
+  L 11 [t] lvl  40 Cin   64 N  32    mode 1 conv              : err 1.4e-03 | stray 0 | non-zero where CPU is zero 0 | p50     484 us min     428 us  ok
+  L 12 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     424 us min     397 us  ok
+  L 13 [t] lvl  40 Cin   96 N  32    mode 1 conv              : err 3.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     550 us min     507 us  ok
+  L 14 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 5.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     444 us min     395 us  ok
+  L 15 [p] lvl  40 Cin  160 N  64    mode 1 conv              : err 2.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     384 us min     354 us  ok
+  L 16 [t] lvl  40 Cin   64 N  64    mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     466 us min     440 us  ok
+  L 17 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 1.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     388 us min     335 us  ok
+  L 18 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     312 us min     296 us  ok
+  L 19 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 1.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     404 us min     387 us  ok
+  L 20 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 1.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     422 us min     381 us  ok
+  L 21 [t] lvl  40 Cin   64 N  32    mode 1 conv              : err 6.3e-04 | stray 0 | non-zero where CPU is zero 0 | p50     472 us min     457 us  ok
+  L 22 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 1.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     433 us min     389 us  ok
+  L 23 [t] lvl  40 Cin   96 N  32    mode 1 conv              : err 1.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     550 us min     514 us  ok
+  L 24 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     410 us min     382 us  ok
+  L 25 [p] lvl  40 Cin  160 N  64    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     361 us min     337 us  ok
+  L 26 [t] lvl  40 Cin   64 N  64    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     484 us min     455 us  ok
+  L 27 [p] lvl  40 Cin  256 N 128    mode 1 conv              : err 1.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     393 us min     356 us  ok
+  L 28 [s] lvl  20 Cin  128 N 128    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     353 us min     291 us  ok
+  L 29 [s] lvl  20 Cin  128 N  64    mode 1 conv              : err 2.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     317 us min     303 us  ok
+  L 30 [p] lvl  20 Cin  192 N 192/R2 mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     290 us min     262 us  ok
+  L 31 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 4.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     229 us min     220 us  ok
+  L 32 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 3.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     241 us min     219 us  ok
+  L 33 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     279 us min     259 us  ok
+  L 34 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     264 us min     250 us  ok
+  L 35 [t] lvl  20 Cin  128 N  48    mode 1 conv              : err 2.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     345 us min     302 us  ok
+  L 36 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 7.4e-04 | stray 0 | non-zero where CPU is zero 0 | p50     264 us min     257 us  ok
+  L 37 [t] lvl  20 Cin  192 N  48    mode 1 conv              : err 1.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     344 us min     334 us  ok
+  L 38 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     275 us min     256 us  ok
+  L 39 [p] lvl  20 Cin  320 N  96    mode 1 conv              : err 6.4e-04 | stray 0 | non-zero where CPU is zero 0 | p50     238 us min     227 us  ok
+  L 40 [t] lvl  20 Cin   96 N  96    mode 1 conv              : err 1.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     281 us min     266 us  ok
+  L 41 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 2.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     241 us min     225 us  ok
+  L 42 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 2.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     224 us min     217 us  ok
+  L 43 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 4.3e-04 | stray 0 | non-zero where CPU is zero 0 | p50     261 us min     249 us  ok
+  L 44 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 1.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     255 us min     245 us  ok
+  L 45 [t] lvl  20 Cin  128 N  48    mode 1 conv              : err 2.7e-04 | stray 0 | non-zero where CPU is zero 0 | p50     303 us min     293 us  ok
+  L 46 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     263 us min     247 us  ok
+  L 47 [t] lvl  20 Cin  192 N  48    mode 1 conv              : err 1.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     357 us min     347 us  ok
+  L 48 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 3.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     262 us min     250 us  ok
+  L 49 [p] lvl  20 Cin  320 N  96    mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     227 us min     220 us  ok
+  L 50 [t] lvl  20 Cin   96 N  96    mode 1 conv              : err 1.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     276 us min     266 us  ok
+  L 51 [p] lvl  20 Cin  384 N 192/R2 mode 1 conv              : err 2.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     320 us min     286 us  ok
+  L 52 [s] lvl  10 Cin  192 N 128    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     362 us min     339 us  ok
+  L 53 [s] lvl  10 Cin  192 N 128    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     369 us min     355 us  ok
+  L 54 [p] lvl  10 Cin  256 N 256/R2 mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     296 us min     267 us  ok
+  L 55 [p] lvl  10 Cin  128 N  64    mode 1 conv              : err 1.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     239 us min     223 us  ok
+  L 56 [p] lvl  10 Cin  128 N  64    mode 1 conv              : err 1.0e-05 | stray 0 | non-zero where CPU is zero 0 | p50     230 us min     221 us  ok
+  L 57 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 1.2e-04 | stray 0 | non-zero where CPU is zero 0 | p50     253 us min     242 us  ok
+  L 58 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 2.1e-04 | stray 0 | non-zero where CPU is zero 0 | p50     255 us min     249 us  ok
+  L 59 [t] lvl  10 Cin  128 N  64    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     292 us min     285 us  ok
+  L 60 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 1.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     268 us min     260 us  ok
+  L 61 [t] lvl  10 Cin  192 N  64    mode 1 conv              : err 4.5e-04 | stray 0 | non-zero where CPU is zero 0 | p50     349 us min     327 us  ok
+  L 62 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 1.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     326 us min     288 us  ok
+  L 63 [p] lvl  10 Cin  320 N 128    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     237 us min     225 us  ok
+  L 64 [t] lvl  10 Cin  128 N 128    mode 1 conv              : err 4.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     411 us min     390 us  ok
+  L 65 [p] lvl  10 Cin  128 N  64    mode 1 conv              : err 6.1e-04 | stray 0 | non-zero where CPU is zero 0 | p50     233 us min     221 us  ok
+  L 66 [p] lvl  10 Cin  128 N  64    mode 1 conv              : err 1.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     281 us min     233 us  ok
+  L 67 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 6.2e-04 | stray 0 | non-zero where CPU is zero 0 | p50     255 us min     245 us  ok
+  L 68 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 3.1e-04 | stray 0 | non-zero where CPU is zero 0 | p50     265 us min     255 us  ok
+  L 69 [t] lvl  10 Cin  128 N  64    mode 1 conv              : err 1.2e-04 | stray 0 | non-zero where CPU is zero 0 | p50     316 us min     291 us  ok
+  L 70 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 2.2e-04 | stray 0 | non-zero where CPU is zero 0 | p50     251 us min     247 us  ok
+  L 71 [t] lvl  10 Cin  192 N  64    mode 1 conv              : err 6.3e-04 | stray 0 | non-zero where CPU is zero 0 | p50     337 us min     329 us  ok
+  L 72 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 1.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     286 us min     257 us  ok
+  L 73 [p] lvl  10 Cin  320 N 128    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     271 us min     235 us  ok
+  L 74 [t] lvl  10 Cin  128 N 128    mode 1 conv              : err 7.1e-04 | stray 0 | non-zero where CPU is zero 0 | p50     335 us min     297 us  ok
+  L 75 [p] lvl  10 Cin  512 N 256/R2 mode 1 conv              : err 3.8e-04 | stray 0 | non-zero where CPU is zero 0 | p50     374 us min     326 us  ok
+  L 76 [p] lvl  10 Cin  256 N 128    mode 1 conv              : err 4.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     284 us min     258 us  ok
+  L 77 [p] lvl  10 Cin  512 N 256/R2 mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     329 us min     308 us  ok
+  L 78 [t] lvl  10 Cin  256 N  64    mode 1 conv              : err 5.6e-04 | stray 0 | non-zero where CPU is zero 0 | p50     435 us min     407 us  ok
+  L 79 [t] lvl  10 Cin  256 N 128    mode 1 conv              : err 3.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     398 us min     364 us  ok
+  L 80 [p] lvl  20 Cin  448 N 192/R2 mode 1 conv              : err 1.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     347 us min     295 us  ok
+  L 81 [t] lvl  10 Cin   64 N  64    mode 1 conv              : err 2.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     258 us min     249 us  ok
+  L 82 [t] lvl  10 Cin  128 N 128    mode 1 conv              : err 6.5e-04 | stray 0 | non-zero where CPU is zero 0 | p50     299 us min     293 us  ok
+  L 83 [p] lvl  10 Cin   64 N  64    mode 0 cv2.2.2           : err 2.5e-06 | stray 0 | non-zero where CPU is zero 0 | p50     275 us min     234 us  ok
+  L 84 [p] lvl  10 Cin  128 N  18    mode 0 cv3.2.2           : err 0.0e+00 | stray 0 | non-zero where CPU is zero 0 | p50     239 us min     213 us  ok
+  L 85 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 2.4e-03 | stray 0 | non-zero where CPU is zero 0 | p50     247 us min     233 us  ok
+  L 86 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 1.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     264 us min     234 us  ok
+  L 87 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 6.5e-04 | stray 0 | non-zero where CPU is zero 0 | p50     270 us min     260 us  ok
+  L 88 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 1.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     269 us min     259 us  ok
+  L 89 [t] lvl  20 Cin  128 N  48    mode 1 conv              : err 2.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     295 us min     287 us  ok
+  L 90 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     261 us min     259 us  ok
+  L 91 [t] lvl  20 Cin  192 N  48    mode 1 conv              : err 4.4e-04 | stray 0 | non-zero where CPU is zero 0 | p50     339 us min     329 us  ok
+  L 92 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 3.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     333 us min     268 us  ok
+  L 93 [p] lvl  20 Cin  320 N  96    mode 1 conv              : err 2.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     231 us min     227 us  ok
+  L 94 [t] lvl  20 Cin   96 N  96    mode 1 conv              : err 1.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     349 us min     319 us  ok
+  L 95 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 6.7e-04 | stray 0 | non-zero where CPU is zero 0 | p50     236 us min     226 us  ok
+  L 96 [p] lvl  20 Cin   96 N  48    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     291 us min     217 us  ok
+  L 97 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     270 us min     256 us  ok
+  L 98 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     261 us min     242 us  ok
+  L 99 [t] lvl  20 Cin  128 N  48    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     294 us min     283 us  ok
+  L100 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 2.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     297 us min     270 us  ok
+  L101 [t] lvl  20 Cin  192 N  48    mode 1 conv              : err 1.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     328 us min     321 us  ok
+  L102 [t] lvl  20 Cin   64 N  48    mode 1 conv              : err 3.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     270 us min     252 us  ok
+  L103 [p] lvl  20 Cin  320 N  96    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     229 us min     221 us  ok
+  L104 [t] lvl  20 Cin   96 N  96    mode 1 conv              : err 1.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     312 us min     272 us  ok
+  L105 [p] lvl  20 Cin  384 N 192/R2 mode 1 conv              : err 1.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     286 us min     273 us  ok
+  L106 [t] lvl  20 Cin  192 N  64    mode 1 conv              : err 3.5e-04 | stray 0 | non-zero where CPU is zero 0 | p50     420 us min     313 us  ok
+  L107 [t] lvl  20 Cin  192 N 128    mode 1 conv              : err 1.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     431 us min     402 us  ok
+  L108 [p] lvl  40 Cin  320 N 128    mode 1 conv              : err 3.4e-03 | stray 0 | non-zero where CPU is zero 0 | p50     382 us min     362 us  ok
+  L109 [t] lvl  20 Cin   64 N  64    mode 1 conv              : err 3.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     251 us min     248 us  ok
+  L110 [t] lvl  20 Cin  128 N 128    mode 1 conv              : err 4.7e-04 | stray 0 | non-zero where CPU is zero 0 | p50     307 us min     291 us  ok
+  L111 [p] lvl  20 Cin   64 N  64    mode 0 cv2.1.2           : err 0.0e+00 | stray 0 | non-zero where CPU is zero 0 | p50     211 us min     200 us  ok
+  L112 [p] lvl  20 Cin  128 N  18    mode 0 cv3.1.2           : err 0.0e+00 | stray 0 | non-zero where CPU is zero 0 | p50     247 us min     215 us  ok
+  L113 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 3.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     346 us min     309 us  ok
+  L114 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 2.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     327 us min     315 us  ok
+  L115 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.3e-03 | stray 0 | non-zero where CPU is zero 0 | p50     393 us min     377 us  ok
+  L116 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     405 us min     375 us  ok
+  L117 [t] lvl  40 Cin   64 N  32    mode 1 conv              : err 4.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     465 us min     436 us  ok
+  L118 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.9e-03 | stray 0 | non-zero where CPU is zero 0 | p50     399 us min     370 us  ok
+  L119 [t] lvl  40 Cin   96 N  32    mode 1 conv              : err 7.1e-04 | stray 0 | non-zero where CPU is zero 0 | p50     544 us min     512 us  ok
+  L120 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     393 us min     373 us  ok
+  L121 [p] lvl  40 Cin  160 N  64    mode 1 conv              : err 3.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     355 us min     327 us  ok
+  L122 [t] lvl  40 Cin   64 N  64    mode 1 conv              : err 1.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     467 us min     434 us  ok
+  L123 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 4.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     347 us min     315 us  ok
+  L124 [p] lvl  40 Cin   64 N  32    mode 1 conv              : err 1.7e-03 | stray 0 | non-zero where CPU is zero 0 | p50     344 us min     325 us  ok
+  L125 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 2.5e-03 | stray 0 | non-zero where CPU is zero 0 | p50     472 us min     395 us  ok
+  L126 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 1.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     446 us min     384 us  ok
+  L127 [t] lvl  40 Cin   64 N  32    mode 1 conv              : err 1.4e-03 | stray 0 | non-zero where CPU is zero 0 | p50     470 us min     439 us  ok
+  L128 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 4.6e-03 | stray 0 | non-zero where CPU is zero 0 | p50     395 us min     377 us  ok
+  L129 [t] lvl  40 Cin   96 N  32    mode 1 conv              : err 1.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     570 us min     504 us  ok
+  L130 [t] lvl  40 Cin   32 N  32    mode 1 conv              : err 3.2e-03 | stray 0 | non-zero where CPU is zero 0 | p50     414 us min     399 us  ok
+  L131 [p] lvl  40 Cin  160 N  64    mode 1 conv              : err 9.6e-04 | stray 0 | non-zero where CPU is zero 0 | p50     385 us min     329 us  ok
+  L132 [t] lvl  40 Cin   64 N  64    mode 1 conv              : err 2.1e-03 | stray 0 | non-zero where CPU is zero 0 | p50     473 us min     453 us  ok
+  L133 [p] lvl  40 Cin  256 N 128    mode 1 conv              : err 1.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     372 us min     360 us  ok
+  L134 [t] lvl  40 Cin  128 N  64    mode 1 conv              : err 2.0e-03 | stray 0 | non-zero where CPU is zero 0 | p50     623 us min     602 us  ok
+  L135 [t] lvl  40 Cin  128 N 128    mode 1 conv              : err 1.8e-03 | stray 0 | non-zero where CPU is zero 0 | p50     648 us min     601 us  ok
+  L136 [t] lvl  40 Cin   64 N  64    mode 1 conv              : err 2.4e-03 | stray 0 | non-zero where CPU is zero 0 | p50     500 us min     496 us  ok
+  L137 [t] lvl  40 Cin  128 N 128    mode 1 conv              : err 7.0e-04 | stray 0 | non-zero where CPU is zero 0 | p50     623 us min     605 us  ok
+  L138 [p] lvl  40 Cin   64 N  64    mode 0 cv2.0.2           : err 2.6e-04 | stray 0 | non-zero where CPU is zero 0 | p50     327 us min     298 us  ok
+  L139 [p] lvl  40 Cin  128 N  18    mode 0 cv3.0.2           : err 0.0e+00 | stray 0 | non-zero where CPU is zero 0 | p50     437 us min     329 us  ok
+RESULT: PASS; worst layer error 5.6e-03

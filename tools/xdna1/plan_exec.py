@@ -118,7 +118,8 @@ class Exec:
         out = self.silu(out.astype(np.float32))
         self.put(d["out"], self.rnd(out))
 
-    def run(self, img_hwc, log=None):
+    def run(self, img_hwc, log=None, snap=None, snaps=None):
+        """snap: set of layer indices to snapshot (arena copy before and after that layer) into the dict snaps"""
         self.layer0(img_hwc)
         for st in self.P.steps:
             if st[0] == "special": continue
@@ -126,5 +127,8 @@ class Exec:
                 hp = st[1]
                 (self.planes if hp.kind.startswith("planes") else self.host_map)(hp)
             else:
-                l = self.P.layers[st[1]]; self.layer(l)
+                l = self.P.layers[st[1]]
+                if snap is not None and st[1] in snap: pre = self.arena.copy()
+                self.layer(l)
+                if snap is not None and st[1] in snap: snaps[st[1]] = (pre, self.arena.copy())
                 if log is not None and l.entry == 0: log.append((l.out_tensor, l.node))
