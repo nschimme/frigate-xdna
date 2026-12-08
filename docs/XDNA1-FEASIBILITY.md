@@ -757,8 +757,18 @@ The same 7-segment frame, but the arena lives in one mapped buffer and each host
 layer 0 on the CPU 25 ms (numpy fp64 loop) | layer-0 push 1.1 ms** (was 612 ms of host time with whole-arena copies). So today ~74 ms/frame wall with ~41 ms of CPU work in Python/numpy; layer 0 is the largest remaining host item, so moving it onto the NPU (one more stride-2 layer, ~3 ms device) is the next step and would leave
 roughly device 35 ms + ~16 ms host passes (numpy; a native implementation should be several times cheaper).
 
+### CPU core-time (the go/no-go for the offload goal) (`run_frame_fast.py`, `bench_ort_cpu.py`)
+Method: per-frame CPU of the whole pipeline (layer 0, host passes, syncs, device waits, ORT head decode; the ORT reference run excluded) via `time.thread_time()` / `process_time()`, single-threaded BLAS/ORT with ORT spinning disabled. A first measurement read 850 core-ms per frame and 210 core-ms
+"during the waits": that was **ORT / BLAS worker threads spinning** (process-wide CPU time), not the NPU wait; with spinning off the numbers below hold.
+- **`r.wait()` blocks, it does not spin: 0.7 core-ms per frame over all 7 waits** (32 ms of wall). The 32 ms of NPU time is free CPU time.
+- **Whole pipeline today (Python/numpy, layer 0 still on the CPU): 39 core-ms main thread / 43 core-ms process per frame** (wall ~70 ms: device 31, host passes 14, layer 0 20, head decode and the rest).
+- ORT CPU baseline (same model): **1 thread 47 core-ms (47 ms wall); 4 threads 62-65 core-ms (16-20 ms wall); 8 threads 87-96 core-ms (12-18 ms wall)**; ORT's own spinning is not what makes it expensive, the parallel overhead is.
+- So the NPU path is already **~1.1x cheaper than ORT 1 thread and ~1.5x cheaper than ORT 4 threads in core-ms**, before layer 0 moves onto the NPU (-20 ms) and before any native host code; with layer 0 on the NPU the pipeline is ~19 core-ms (about 2.5x cheaper than 1-thread ORT, ~3.3x vs 4 threads), at ~50 ms wall.
+- Per-frame arena clear (`dev16[:] = 0`, 31.7 MB sync + `ex.arena[:] = 0`) is **not needed: head outputs are bit-identical on all 8 frames without it** (zero once at startup); NOCLEAR is now the default path to use (the flag stays to re-verify).
+
 ### Remaining
 1. Layer 0 on the NPU (Cin = 4 parity planes, one 32-element chunk per dy, zero weight rows, K = 96) plus the host-side input conversion into the planes.
-2. Native (C) host passes: plane splits with the fused AvgPool, max-pool, resize, head decode; target a few ms of CPU per frame; then measure real latency and CPU against the 4-thread ORT baseline (15.4 ms, ~4 cores busy).
-3. Tuning of the slow levels (40x40 3x3 layers 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
-4. A runnable sidecar: wire this plan, executor and weights into the frigate-xdna manager's worker and compile backend (NPU1 target profile, weights packed at prepare time, segment streams as artifacts). `a_shims = 2` and the in-dispatch copy fifo are shelved.
+2. Profile the host passes per pass (planes / avg planes / max-pool / resize / head readback; sync vs bf16 conversion vs compute) before writing native code; native bf16 in place on the mapped buffer is likely the fix. Check whether the 2x nearest resize can become a repeated-pixel A walk.
+3. Throughput: two arenas so frame B's segments run while frame A's host passes do.
+4. Tuning of the slow levels (40x40 3x3 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
+5. A runnable sidecar wired into the frigate-xdna manager (NPU1 target profile, weights packed at prepare time, segment streams as artifacts).

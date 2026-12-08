@@ -11,7 +11,7 @@ MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx"); IMGS = sor
 model = shape_inference.infer_shapes(onnx.load(MODEL)); P = plan_model.build(model, 128); assert not plan_model.check(P)
 ex = plan_exec.Exec(P, model, fp32=False)
 heads = [l.out_tensor for l in P.layers if l.spec.mode == 0]; utils.extract_model(MODEL, "/tmp/head.onnx", heads, ["output"])
-so = ort.SessionOptions(); so.log_severity_level = 3
+so = ort.SessionOptions(); so.log_severity_level = 3; so.intra_op_num_threads = 1; so.add_session_config_entry('session.intra_op.allow_spinning', '0')
 head = ort.InferenceSession("/tmp/head.onnx", so, providers=["CPUExecutionProvider"]); full = ort.InferenceSession(MODEL, so, providers=["CPUExecutionProvider"])
 dev = pyxrt.device(0); S = pyxrt.xclBOSyncDirection; TO, FROM = S.XCL_BO_SYNC_BO_TO_DEVICE, S.XCL_BO_SYNC_BO_FROM_DEVICE
 xcl = pyxrt.xclbin(xb); dev.register_xclbin(xcl); ctx = pyxrt.hw_context(dev, xcl.get_uuid()); k = pyxrt.kernel(ctx, xcl.get_kernels()[0].get_name())
@@ -41,11 +41,14 @@ def push(rs):
 def pull_all_heads():
     rs = [rng_region(t) for t in heads]; pull(rs)
 
-ious, ds, nref = [], [], 0
+NOCLEAR = bool(os.environ.get('NOCLEAR')); DUMP = os.environ.get('DUMP')
+dev16[:] = 0; bC.sync(TO)
+ious, ds, nref = [], [], 0; CPU = {'frame': [], 'wait': [], 'proc': []}; wall = []
 seg_t = {s: [] for s in P.segments}; T = {"layer0": [], "host": [], "push0": [], "device": []}
 for pth in IMGS:
     im = cv2.cvtColor(cv2.imread(pth), cv2.COLOR_BGR2RGB); x = (cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None].copy()
-    dev16[:] = 0; bC.sync(TO); ex.arena[:] = 0
+    c_frame0 = time.thread_time(); p_frame0 = time.process_time(); w_frame0 = time.perf_counter(); cwait = 0.0
+    if not NOCLEAR: dev16[:] = 0; bC.sync(TO); ex.arena[:] = 0
     t0 = time.perf_counter(); ex.layer0(x[0].transpose(1, 2, 0)); T["layer0"].append(time.perf_counter() - t0)
     t0 = time.perf_counter(); rs = [rng_region(P.layer0["out"])]; push(rs); T["push0"].append(time.perf_counter() - t0)
     th = tdev = 0.0; steps = P.steps; i = 0
@@ -57,14 +60,18 @@ for pth in IMGS:
         j = i
         while j < len(steps) and steps[j][0] == "layer": j += 1
         seg = (steps[i][1], steps[j - 1][1] + 1)
-        t0 = time.perf_counter(); r = k(3, streams[seg][0], streams[seg][1], bA, bW, bC); r.wait(); d = time.perf_counter() - t0; seg_t[seg].append(d); tdev += d; i = j
+        t0 = time.perf_counter(); c0 = time.thread_time(); r = k(3, streams[seg][0], streams[seg][1], bA, bW, bC); r.wait(); cwait += time.thread_time() - c0; d = time.perf_counter() - t0; seg_t[seg].append(d); tdev += d; i = j
     t0 = time.perf_counter(); pull_all_heads(); th += time.perf_counter() - t0
     T["host"].append(th); T["device"].append(tdev)
     feed = {h.name: ex.get(h.name).transpose(2, 0, 1)[None] for h in head.get_inputs()}
-    out = head.run(None, feed)[0]; ref = full.run(None, {"images": x})[0]
+    out = head.run(None, feed)[0]
+    CPU['frame'].append(time.thread_time() - c_frame0); CPU['proc'].append(time.process_time() - p_frame0); CPU['wait'].append(cwait); wall.append(time.perf_counter() - w_frame0)
+    if DUMP: np.save(f"{DUMP}_{len(wall)}.npy", out)
+    ref = full.run(None, {"images": x})[0]
     r = postproc.dets(ref, 0.6); i_, d_ = postproc.match_stats(r, postproc.dets(out, 0.3)); ious += i_; ds += d_; nref += len(r)
 ious, ds = np.array(ious), np.array(ds)
 print(f"{len(IMGS)} frames; reference detections (>= 0.6): {nref}")
 if nref: print(f"  matched IoU>0.5: {int((ious > 0.5).sum())}/{nref}; IoU mean {ious.mean():.3f} min {ious.min():.3f}; |score delta| mean {ds.mean():.3f} max {ds.max():.3f}")
 med = {k_: np.median(v) * 1e3 for k_, v in T.items()}
 print(f"median ms/frame: device {med['device']:.1f} | host passes+syncs (numpy, incl. head readback) {med['host']:.1f} | layer 0 on CPU (numpy fp64 loop) {med['layer0']:.0f} | layer-0 push {med['push0']:.1f}")
+print(f"per frame (median): wall {np.median(wall)*1e3:.1f} ms | main-thread CPU {np.median(CPU['frame'])*1e3:.1f} core-ms (whole process {np.median(CPU['proc'])*1e3:.1f}) (layer 0 + host passes + head decode + waits) | of which during the device waits {np.median(CPU['wait'])*1e3:.1f} core-ms | clear per frame: {not NOCLEAR}")
