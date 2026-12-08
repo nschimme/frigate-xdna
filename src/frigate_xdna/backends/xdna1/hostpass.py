@@ -33,6 +33,7 @@ def build(out):
     """Compile hostpass.c to `out` (the release build and the dev fallback)."""
     src = os.path.join(_here, "hostpass.c")
     subprocess.check_call(["gcc", *GCC_FLAGS, src, "-o", out, "-lm"])
+    os.chmod(out, 0o755)  # independent of the caller's umask
 
 
 def _private_dir(path):
@@ -47,26 +48,47 @@ def _private_dir(path):
     return path
 
 
+def _trusted(so):
+    """The library is dlopen()ed into the worker: the file and its directory
+    must belong to this user or root and not be group/world-writable."""
+    for p in (so, os.path.dirname(os.path.abspath(so))):
+        st = os.stat(p)
+        if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+            raise RuntimeError(
+                f"refusing to load {so}: {p} must be owned by this user or "
+                "root and not group/world-writable"
+            )
+    return so
+
+
 def _resolve_so():
     """Prebuilt libhostpass.so (HOSTPASS_LIB, or next to this module: no
-    compiler needed at runtime); otherwise a dev build in a private dir."""
+    compiler needed at runtime); otherwise a dev build in a private dir.
+
+    The worker runs with a minimal environment (no HOME, no HOSTPASS_*), so
+    in production only the packaged library applies."""
     explicit = os.environ.get("HOSTPASS_LIB")
     if explicit:
-        return explicit
+        return _trusted(explicit)
     packaged = os.path.join(_here, "libhostpass.so")
     if os.path.exists(packaged):
-        return packaged
+        return _trusted(packaged)
     cache = os.environ.get("HOSTPASS_BUILD") or os.path.join(
         os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
         "frigate-xdna",
     )
+    if not os.path.isabs(cache):
+        raise RuntimeError(
+            f"no prebuilt libhostpass.so and no usable build dir ({cache!r} is "
+            "not absolute); run `make build-hostpass`"
+        )
     so = os.path.join(_private_dir(cache), "libhostpass.so")
     src = os.path.join(_here, "hostpass.c")
     if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
         tmp = f"{so}.{os.getpid()}.tmp"
         build(tmp)
         os.replace(tmp, so)
-    return so
+    return _trusted(so)
 
 
 def _lib(path=None):

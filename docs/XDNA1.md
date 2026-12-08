@@ -159,7 +159,7 @@ python3 -m frigate_xdna health --ready                                  # exit 0
 | `FXDNA_BACKEND` | unset (vendor backend) | `xdna1` selects this backend |
 | `FXDNA_XDNA1_PYTHON` | the running interpreter | interpreter that has mlir-aie, llvm-aie, onnx (compile only) |
 | `FXDNA_XDNA1_TOOLS` | `src/frigate_xdna/backends/xdna1` (package) | directory holding the worker launcher; a dir with its own compile_model.py overrides the compiler entry |
-| `HOSTPASS_LIB` | `<package>/libhostpass.so` | Prebuilt host-pass library (`make build-hostpass`). Without one, the dev fallback compiles `hostpass.c` into `HOSTPASS_BUILD` (default `~/.cache/frigate-xdna`), which must be a private directory; `/tmp` is refused. |
+| `HOSTPASS_LIB`, `HOSTPASS_BUILD` | packaged `libhostpass.so` | Dev/test only: they apply to in-process use (tests, `eval_native_hw.py`), **not** to the worker, whose environment is minimal (no `HOME`, no `HOSTPASS_*`) and which only finds the packaged library (`make build-hostpass`) or, failing that, builds under the passwd home's `~/.cache/frigate-xdna`. The library, and its directory, must be owned by the user or root and not group/world-writable. No gcc is needed at runtime once `make build-hostpass` has run; neither the image nor the e2e scripts run it yet. |
 | `FXDNA_XDNA1_JOBS` | 4 | parallel instruction-stream builds |
 | `FXDNA_XDNA1_LIBS`, `FXDNA_XDNA1_XRT_ROOT` | `/usr/lib/x86_64-linux-gnu`, `/usr` | XRT locations for the worker child |
 

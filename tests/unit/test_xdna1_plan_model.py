@@ -591,6 +591,17 @@ class TestPlanModelSynthetic(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_ONNX, "onnx not installed")
 class TestPlanModelMultiSize(unittest.TestCase):
+
+    def setUp(self):
+        # in-process gcc fallback builds go to a private tempdir, not ~/.cache
+        import tempfile
+        from unittest import mock
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.dict(os.environ, {"HOSTPASS_BUILD": d.name})
+        p.start()
+        self.addCleanup(p.stop)
     def _verify_fp32(self, model, m=None):
         from frigate_xdna.backends.xdna1 import (
             hostpass,

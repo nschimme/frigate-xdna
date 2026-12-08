@@ -88,6 +88,17 @@ def _dfl_reference_decode(box_maps, cls_maps, strides, img_wh, score_thr=0.25):
 
 @unittest.skipUnless(shutil.which("gcc") and HAVE_ONNX, "needs gcc and onnx")
 class TestNativeDflAndOps(unittest.TestCase):
+
+    def setUp(self):
+        # in-process gcc fallback builds go to a private tempdir, not ~/.cache
+        import tempfile
+        from unittest import mock
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.dict(os.environ, {"HOSTPASS_BUILD": d.name})
+        p.start()
+        self.addCleanup(p.stop)
     def _dummy_plan_for_heads(self, img_size, cc):
         from frigate_xdna.backends.xdna1 import plan_model
 
@@ -340,8 +351,13 @@ class TestHostpassLibraryResolution(unittest.TestCase):
         return mock.patch.dict(os.environ, base, clear=True)
 
     def test_explicit_prebuilt_library_wins_without_a_compiler(self):
-        with self._env(HOSTPASS_LIB="/opt/x/libhostpass.so"):
-            self.assertEqual(self.hp._resolve_so(), "/opt/x/libhostpass.so")
+        with tempfile.TemporaryDirectory() as d:
+            so = os.path.join(d, "libhostpass.so")
+            open(so, "wb").close()
+            os.chmod(d, 0o755)
+            os.chmod(so, 0o755)
+            with self._env(HOSTPASS_LIB=so):
+                self.assertEqual(self.hp._resolve_so(), so)
 
     def test_build_dir_must_be_private(self):
         with tempfile.TemporaryDirectory() as d:
@@ -350,6 +366,29 @@ class TestHostpassLibraryResolution(unittest.TestCase):
                 self.hp._private_dir(d)
             os.chmod(d, 0o700)
             self.assertEqual(self.hp._private_dir(d), d)
+
+    def test_prebuilt_library_must_be_trusted(self):
+        with tempfile.TemporaryDirectory() as d:
+            so = os.path.join(d, "libhostpass.so")
+            open(so, "wb").close()
+            os.chmod(d, 0o755)
+            os.chmod(so, 0o755)
+            self.assertEqual(self.hp._trusted(so), so)
+            os.chmod(so, 0o775)  # group-writable file
+            with self.assertRaises(RuntimeError):
+                self.hp._trusted(so)
+            os.chmod(so, 0o755)
+            os.chmod(d, 0o777)  # world-writable directory
+            with self.assertRaises(RuntimeError):
+                self.hp._trusted(so)
+            os.chmod(d, 0o755)
+
+    def test_relative_cache_dir_is_refused(self):
+        with self._env(HOSTPASS_BUILD="rel/dir"):
+            if os.path.exists(os.path.join(self.hp._here, "libhostpass.so")):
+                self.skipTest("prebuilt library present; no fallback build")
+            with self.assertRaises(RuntimeError):
+                self.hp._resolve_so()
 
     def test_world_writable_tmp_is_refused_as_a_build_dir(self):
         with self._env(HOSTPASS_BUILD="/tmp"):
