@@ -630,12 +630,34 @@ the NPU to be idle during each copy (copies depend on the producing layer, and t
 Not verified: numerical correctness of the copy-between-dispatch scheme on real layers (the benchmark times the pattern with random data), and cache coherence/visibility rules of `host_only` BOs
 beyond the sync calls used.
 
+### Segmentation mechanics proven on hardware (`kernels/conv3x3_seg.py`, `bench_seg_pair.py`)
+The earlier benchmark replayed one 2-layer dispatch 11 times and did not exercise segmentation. Changes: the core no longer loops over layers (the worker body already repeats, one layer per
+barrier arm, so core code does not depend on how many layers a dispatch covers) and a `--segment a:b` option emits only layers [a, b) in the runtime sequence.
+- xclbins built for the full table, layer 0 only, layer 1 only and a 3-layer table are all **200,431 bytes and differ in 66-67 bytes** (header/identity fields near offsets 0x128-0x1af, a few metadata bytes
+  around 0x2fa30 and 0x304xx); the ~200 KB design content is the same. Only the instruction streams differ (34.6 / 17.1 / 17.1 / 52.2 KB). So one xclbin and one hw_context serve any segmenting.
+- Hardware run: one context, one xclbin; dispatch 1 = layer-0 stream, a host round trip of layer 0's output region through the mapped buffer (`sync` from device, copy, `sync` to device), dispatch 2 = layer-1
+  stream. Results identical to the single-dispatch pair: layer errors 3.9e-3 / 1.9e-3, edge pixels fine, **0 non-zero border/garbage/spill values**, 100 runs with 0 mismatches, 20 changing-input runs worst
+  4.4e-3; same with the xclbin from the other build (control). `xrt-smi` healthy.
+- Switching instruction streams inside one context costs **nothing**: layer-0 stream 717 us repeated vs 634 us interleaved with layer 1's stream, layer-1 stream 673 vs 650 us. The 3.1 ms first-dispatch penalty
+  measured earlier belongs to context creation / design load, not to a change of program.
+
+### Cost and necessity of `sync` (`bench_sync.py`)
+`sync` is cheap: 0.3 us for 64 B and 4 KB, ~1 us for 64 KB, **16-18 us for 1.66 MB** (both directions), so the earlier ~100 us per copy was mostly Python overhead, not sync (memcpy 17-31 us for 0.83 MB). Whether
+syncs can be dropped: reading device-written data through the mapped buffer **without** `FROM_DEVICE` sync returned stale data in **1 of 60** runs, so the device->host sync is required; host->device writes
+through the map without a sync gave 0 mismatches in 120 checks, but both syncs are cheap enough to keep. (A native worker also removes the Python/numpy overhead in the copy loop.)
+
+### CPU accounting restated (per frame, not one percentage)
+Measured: 11 dispatches + 10 host copies in Python = 2.03 ms CPU (0.71 ms dispatches at ~65 us each, 1.32 ms copies + syncs + numpy overhead). Not yet measured natively: input conversion into parity planes (numpy took 2.5 ms;
+native C++ for 307k elements is expected to be a few hundred us), head decode (0.16 ms in numpy), ZMQ handling. A realistic native total is ~1.5-3 ms of CPU per frame, against ~47 ms of CPU per frame for the
+model on one CPU thread (about 15-30x less CPU) and ~15 ms+ of CPU-thread time with 4 threads: that is the real measure of "freeing CPU". As a share of one core that is 2.5-6% at 20-30 fps and <2% at Frigate-typical
+5-10 fps. The earlier single assumed gate (>= 30 fps at < 5% of a core) is therefore borderline at 30 fps and comfortably met at lower frame rates; report CPU-ms per frame and the fps range, not one number.
+
 ### Remaining
-1. Build the segmented executor around one GEMM xclbin: ~11 dispatches per frame (rtp/table per segment), host strided copies (planes, re-layouts, resizes) through mapped BOs with minimal
-   syncs, verify end to end on a real stride-2 layer pair; measure CPU per frame at the real segment boundaries.
+1. Segmented executor around one GEMM xclbin: ~11 dispatches per frame (one instruction stream per segment), host strided copies (plane splits, re-layouts, resizes) through the mapped buffer, verified end to end on
+   a real stride-2 layer pair; optionally reduce copy points (pitch halving at each stride-2 so the output lands in the next level's layout, 6 copy points instead of 10, at the cost of extra rows on big levels).
 2. Residual Add: pitch rule for slot widths (multiples of 32 or ordering), drain-twice for the 43 tensors feeding both a slot and a 3x3 reader, emulator update, then BD/channel check with the extra C drain.
-3. rn > 1 test: a 1x1 producer with N=256 reading a padded map (plain A walk rebased to pixel O-1) feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
+3. rn > 1 test: a 1x1 producer with N=256 reading a padded map feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
 4. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair against the emulator's golden tensors; slotted narrow producer into a 3x3 slot reader (`/m/model.2`); 48-channel layer.
 5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table as segmented dispatches (timing only), then a numerically verified end-to-end frame against the emulator.
 6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes); a runnable sidecar around it
-   (the frigate-xdna manager already provides the Frigate-facing protocol, cache and tests; the XDNA1 worker and compile backend are what remain to build).
+   (the frigate-xdna manager already provides the Frigate-facing protocol, cache and tests; the XDNA1 worker and compile backend are what remain to build). `a_shims = 2` and the in-dispatch copy fifo are shelved.
