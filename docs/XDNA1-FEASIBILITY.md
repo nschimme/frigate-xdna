@@ -383,3 +383,36 @@ H*Wp are garbage (masked later in the epilogue; excluded in this check).
   before the epilogue; the instruction stream would be ~1.1-1.4 MB at m=64.
 - Not done: stride-2 and Cin=48 (needs the zero-padded weight slab), layer chaining with taps from the ACT arena, the
   border mask + SiLU epilogue, fp32 accumulation, and the layer-0 Cin=4 stride-2 walk.
+
+## Whole-model layout emulator (`tools/xdna1/layout_emulator.py`, CPU only)
+numpy model of exactly the planned NPU data layout, run on the real graph: feature maps are flat zero-bordered
+(pixels x C) arrays with guards (Wp = W+2); every stride-1 conv is the proven flat-tap GEMM over M_pad rows with fp32
+accumulation, +bias, SiLU, bf16 rounding, then border/garbage/spill re-zeroing; stride-2 convs use parity planes
+(E rows 2k, O' rows 2k-1; taps at 2r, 2r+Wp_in; output shared-border Wo+1; per-row re-layout back to Wp = W+2);
+AveragePool 2x2 s1 = four flat taps; MaxPool 5x5 = valid-window max; nearest 2x resize = per-row duplication;
+Concat/Slice/Split = channel slots/ranges; the CPU head (reshape, DFL softmax, decode) runs from the six head-conv
+outputs in float. Results on 8 COCO frames (calibration-free; bf16 weights and activations):
+- **13 / 13 reference detections matched (IoU > 0.5)** against ORT fp32 (score >= 0.6 reference, >= 0.3 test);
+  head output max rel err 2.9e-2 .. 5.0e-2 per frame.
+- All 139 convs/SiLU outputs compared per layer against ORT fp32 (cumulative, fed by the emulator's own earlier layers):
+  median max-rel-err 3.1e-2, worst 1.9e-1 (detect-head branch tensors); no O(1) error anywhere, so the index math of
+  every op below is right. Per-layer tensors are the golden references for NPU verification.
+- Ops per frame: conv1x1 s1 47 (+3 grouped), conv3x3 s1 81 (+3 grouped), conv3x3 s2 5, add 30, avgpool 3, maxpool 5x5 3,
+  resize 2, concat 19, slice 12.
+
+Mechanism status (proven on hardware vs still to prove):
+| mechanism | status |
+|---|---|
+| stride-1 1x1/3x3 flat-tap GEMM, chained arena, one-dispatch table | **proven on NPU1** (this doc) |
+| bias | NEW: candidate = one extra k-tile (row 0 = bias) appended to each layer's weights, applied by the epilogue |
+| border/garbage/spill re-zeroing before 3x3/pool consumers | NEW: core-side mask (needs tile row index) or one strided zero-write per layer |
+| fp32 accumulate + SiLU (table tanh) + bf16 cast | NEW core; L1 budget at m=128 = 52 KB of 64 KB (epilogue kernel exists f32->f32) |
+| residual Add (30) | NEW: second input stream into the epilogue, or K-concat |
+| stride-2 conv (5, incl. 26112-row layer 0) | NEW: parity-plane per-row pass + shared-border output + per-row re-layout (~934 rows of DDR->DDR transfers per frame) |
+| AvgPool 2x2 s1 (3) | NEW core mode (4 flat taps) or fold into weights (boundary row/col differs) |
+| MaxPool 5x5 s1 (3) | NEW: needs -inf pad (zero borders would win over negative SiLU outputs) |
+| nearest resize x2 (2) | NEW per-row duplicate pass (~30 rows) |
+| Concat (19) | NEW: C drain with pixel stride Ctot into channel slots |
+| conv reading a channel slice | 10 1x1 convs (strided A walk) and **1 of 89** 3x3 convs (Cin=32 of 64 at 80x80; would need 9 fills, over the 16-BD limit) |
+| grouped convs (6) | dense block-diagonal weights (K x4), no new mechanism |
+Layer 0 (Cin=3) remains host-prepared: planned as Cin=4 parity planes written directly by native input conversion.

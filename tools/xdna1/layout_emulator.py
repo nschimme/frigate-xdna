@@ -1,0 +1,316 @@
+"""Whole-model emulator of the planned NPU1 data layout (numpy, CPU only).
+
+Every op uses only the mechanism planned for the NPU:
+  * feature maps are flat (pixels x C) arrays: zero-bordered, Wp = W + 2, guard pixels around;
+  * conv (stride 1) = GEMM over output rows r = 0..M_pad-1 with flat tap offsets (dy-1)*Wp + (dx-1);
+    fp32 accumulation, + bias, SiLU, bf16 rounding, then border/garbage/spill re-zeroing (NEW mechanism);
+  * stride-2 conv = parity planes (even rows E, odd rows O, shifted by one row) built by a per-row pass (NEW),
+    flat taps at 2r / 2r + Wp_in, output with shared border Wo+1, then a per-row re-layout pass (NEW);
+  * AveragePool 2x2 s1 = 4 flat taps (core mode, NEW); MaxPool 5x5 = window max over valid pixels (NEW: needs
+    -inf borders or masks); nearest Resize = per-row duplication pass (NEW); Concat/Slice/Split = channel slots.
+The CPU head (reshape, DFL softmax, decode) runs from the six head-conv outputs in float via ORT.
+Prints, per mechanism, how many layers used it and the max relative error vs ORT fp32 per layer.
+"""
+import collections
+import glob
+import os
+import sys
+
+import cv2
+import numpy as np
+import onnx
+import onnxruntime as ort
+from onnx import helper, numpy_helper, shape_inference
+
+sys.path.insert(0, "/sp/detector")
+sys.path.insert(0, "/sp/tools")
+from model_util import post_process_yolo  # noqa: E402
+
+MODEL = "/sp/model-yolov9s/yolov9-s-v22-best_320.onnx"
+IMGS = sorted(glob.glob("/sp/images/*.jpg"))
+NIMG = int(os.environ.get("NIMG", "3"))
+BLK = 256  # m=64 * 4 rows
+
+
+def bf16(a):
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    u = a.view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000).view(np.float32)
+
+
+class FM:
+    """Feature map in the standard zero-bordered layout (Wp = W + 2)."""
+
+    def __init__(self, H, W, C, buf=None):
+        self.H, self.W, self.C = H, W, C
+        self.Wp = W + 2
+        self.G = self.Wp + 2                      # front guard pixels
+        self.O = self.G + self.Wp + 1             # flat index of data pixel (0, 0)
+        self.N = self.G + (H + 2) * self.Wp + 3 * self.Wp + BLK + 8
+        self.buf = np.zeros((self.N, C), np.float32) if buf is None else buf
+
+    def data_idx(self):
+        y, x = np.meshgrid(np.arange(self.H), np.arange(self.W), indexing="ij")
+        return (self.O + y * self.Wp + x).reshape(-1)
+
+    def mask(self):
+        m = np.zeros(self.N, bool)
+        m[self.data_idx()] = True
+        return m
+
+    @staticmethod
+    def from_nchw(x):
+        _, C, H, W = x.shape
+        fm = FM(H, W, C)
+        fm.buf[fm.data_idx()] = x[0].transpose(1, 2, 0).reshape(-1, C)
+        return fm
+
+    def to_nchw(self):
+        return self.buf[self.data_idx()].reshape(self.H, self.W, self.C).transpose(2, 0, 1)[None].copy()
+
+    def like(self, C):
+        return FM(self.H, self.W, C)
+
+
+USED = collections.Counter()
+ERR = {}
+
+
+def conv_s1(fm, w, b, silu, groups):
+    """3x3 / 1x1 stride-1 conv via flat taps over M_pad output rows (r = 0 is data pixel (0, -1))."""
+    Cout, Cg, kh, kw = w.shape
+    if groups > 1:  # dense block-diagonal weights
+        dense = np.zeros((Cout, Cg * groups, kh, kw), np.float32)
+        og = Cout // groups
+        for g in range(groups):
+            dense[g * og:(g + 1) * og, g * Cg:(g + 1) * Cg] = w[g * og:(g + 1) * og]
+        w = dense
+    Wp = fm.Wp
+    M = -(-fm.H * Wp // BLK) * BLK
+    q0 = fm.O - 1
+    acc = np.zeros((M, Cout), np.float32)
+    for dy in range(kh):
+        for dx in range(kw):
+            off = (dy - kh // 2) * Wp + (dx - kw // 2)
+            acc += fm.buf[q0 + off:q0 + off + M] @ bf16(w[:, :, dy, dx]).T
+    acc += b[None, :]
+    if silu:
+        acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
+    out = fm.like(Cout)
+    out.buf[q0:q0 + M] = bf16(acc)
+    out.buf *= out.mask()[:, None]            # NEW: border / garbage / spill re-zeroing
+    USED[f"conv{kh}x{kw}s1" + ("g" if groups > 1 else "")] += 1
+    return out
+
+
+def planes(fm):
+    """Per-row pass (NEW): split a std map into parity planes E (rows 2k) and O' (rows 2k-1, O'[0] = top border)."""
+    Wp, H = fm.Wp, fm.H
+    E = np.zeros(((H // 2 + 2) * Wp + 4, fm.C), np.float32)
+    Op = np.zeros(((H // 2 + 2) * Wp + 4, fm.C), np.float32)
+    for y in range(-1, H + 1):  # padded rows incl. top/bottom borders
+        start = fm.O + y * Wp - 1                  # left border pixel of data row y
+        row = fm.buf[start:start + Wp] if 0 <= y < H else np.zeros((Wp, fm.C), np.float32)
+        if y >= 0 and y % 2 == 0:
+            E[(y // 2) * Wp:(y // 2) * Wp + Wp] = row
+        elif y % 2 == 1:
+            Op[((y + 1) // 2) * Wp:((y + 1) // 2) * Wp + Wp] = row   # O'[k'] = row 2k'-1
+        elif y == -1:
+            pass                                    # O'[0] = top border row = zeros
+    return E, Op
+
+
+def conv_s2(fm, w, b, silu):
+    """3x3 stride-2, pad 1, even W: three flat-tap fills from the parity planes; output has shared border Wo + 1."""
+    Cout = w.shape[0]
+    Wp, Ho, Wo = fm.Wp, fm.H // 2, fm.W // 2
+    Wo1 = Wo + 1
+    assert Wp == 2 * Wo1
+    E, Op = planes(fm)
+    M = Ho * Wo1
+    acc = np.zeros((M, Cout), np.float32)
+    r = np.arange(M)
+    for dy in range(3):
+        src, base = (Op, 0) if dy == 0 else ((E, 0) if dy == 1 else (Op, Wp))
+        for dx in range(3):
+            acc += src[2 * r + base + dx] @ bf16(w[:, :, dy, dx]).T
+    acc += b[None, :]
+    if silu:
+        acc = acc * (0.5 * (1.0 + np.tanh(0.5 * acc)))
+    acc = bf16(acc)
+    # per-row re-layout pass (NEW): shared-border rows (Wo data + 1 border) -> std layout (Wo + 2)
+    out = FM(Ho, Wo, Cout)
+    for i in range(Ho):
+        out.buf[out.O + i * out.Wp: out.O + i * out.Wp + Wo] = acc[i * Wo1:i * Wo1 + Wo]
+    USED["conv3x3s2 (parity planes + 2 per-row passes)"] += 1
+    return out
+
+
+def avgpool2(fm):
+    """2x2 stride 1: 4 flat taps; valid positions (y, x) < (H-1, W-1); the last row/col becomes the pad (zero)."""
+    Wp = fm.Wp
+    M = -(-fm.H * Wp // BLK) * BLK
+    q0 = fm.O - 1
+    a = sum(fm.buf[q0 + o:q0 + o + M] for o in (0, 1, Wp, Wp + 1)) * np.float32(0.25)
+    out = fm.like(fm.C)
+    out.buf[q0:q0 + M] = bf16(a)
+    m = out.mask().copy()
+    d = out.data_idx().reshape(fm.H, fm.W)
+    m[d[-1, :]] = False
+    m[d[:, -1]] = False
+    out.buf *= m[:, None]
+    USED["avgpool2x2 (4 flat taps, core mode)"] += 1
+    return out
+
+
+def maxpool5(fm):
+    """5x5 stride 1 pad 2, window max over valid pixels only (pad = -inf): needs -inf borders or position masks."""
+    x = fm.to_nchw()[0].transpose(1, 2, 0)
+    p = np.full((fm.H + 4, fm.W + 4, fm.C), -np.inf, np.float32)
+    p[2:-2, 2:-2] = x
+    out = np.full_like(x, -np.inf)
+    for u in range(5):
+        for v in range(5):
+            out = np.maximum(out, p[u:u + fm.H, v:v + fm.W])
+    r = FM(fm.H, fm.W, fm.C)
+    r.buf[r.data_idx()] = out.reshape(-1, fm.C)
+    USED["maxpool5x5 (valid-window max; needs -inf pad)"] += 1
+    return r
+
+
+def resize2(fm):
+    """Nearest x2 (asymmetric, floor): per-row pass duplicating pixels (NEW)."""
+    out = FM(fm.H * 2, fm.W * 2, fm.C)
+    for y in range(fm.H):
+        src = fm.buf[fm.O + y * fm.Wp: fm.O + y * fm.Wp + fm.W]
+        row = np.repeat(src, 2, axis=0)
+        for a in (0, 1):
+            s = out.O + (2 * y + a) * out.Wp
+            out.buf[s:s + 2 * fm.W] = row
+    USED["resize2x (per-row duplicate pass)"] += 1
+    return out
+
+
+def silu_map(g):
+    sig = {n.input[0]: n for n in g.node if n.op_type == "Sigmoid"}
+    res = {}
+    for n in g.node:
+        if n.op_type == "Mul" and n.input[0] in sig and sig[n.input[0]].output[0] == n.input[1]:
+            res[n.input[0]] = n.output[0]
+        elif n.op_type == "Mul" and n.input[1] in sig and sig[n.input[1]].output[0] == n.input[0]:
+            res[n.input[1]] = n.output[0]
+    return res
+
+
+def main():
+    m = shape_inference.infer_shapes(onnx.load(MODEL))
+    g = m.graph
+    init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+    silu = silu_map(g)
+    skip = set()
+    for n in g.node:
+        if n.op_type == "Sigmoid" and n.input[0] in silu:
+            skip.add(n.name)
+        if n.op_type == "Mul" and (n.input[0] in silu or n.input[1] in silu):
+            skip.add(n.name)
+    # head: stop at the non-SiLU convs of /m/model.29 (box / cls logits per level)
+    head_convs = [n for n in g.node if n.op_type == "Conv" and n.output[0] not in silu
+                  and not (init[n.input[1]].shape[0] == 1 and init[n.input[1]].shape[1] == 16)]
+    head_tensors = [n.output[0] for n in head_convs]
+    # float head subgraph for the CPU: head conv outputs -> final output
+    onnx.utils.extract_model(MODEL, "/tmp/head.onnx", head_tensors, ["output"])
+    so = ort.SessionOptions(); so.log_severity_level = 3
+    head = ort.InferenceSession("/tmp/head.onnx", so, providers=["CPUExecutionProvider"])
+    # reference session exposing every conv / SiLU output for per-layer comparison
+    mref = onnx.ModelProto(); mref.CopyFrom(m)
+    watch = [n.output[0] for n in g.node if n.op_type == "Conv"] + list(silu.values())
+    for t in watch:
+        mref.graph.output.append(helper.make_tensor_value_info(t, onnx.TensorProto.FLOAT, None))
+    ref = ort.InferenceSession(mref.SerializeToString(), so, providers=["CPUExecutionProvider"])
+    rnames = [o.name for o in ref.get_outputs()]
+    pos = {n.output[0]: i for i, n in enumerate(g.node)}
+    tot = {"found": 0, "match": 0}
+    for p in IMGS[-NIMG:]:
+        im = cv2.cvtColor(cv2.imread(p), cv2.COLOR_BGR2RGB)
+        x = (cv2.resize(im, (320, 320)).astype(np.float32) / 255.0).transpose(2, 0, 1)[None].copy()
+        vals = dict(zip(rnames, ref.run(None, {"images": x})))
+        env = {"images": FM.from_nchw(bf16(x))}
+        slices = {}
+        for n in g.node:
+            if n.name in skip:
+                continue
+            t = n.op_type
+            if "/model.29/" in n.name and t in ("Add", "Concat", "Split", "Reshape", "Transpose", "Softmax", "Sub", "Div", "Mul") and "/cv" not in n.name:
+                continue  # detect-head decode: CPU, fed from the head convs
+            ins = [env.get(i) for i in n.input]
+            if t in ("Concat", "Add") and any(v is None for v in ins):
+                print("MISSING INPUT", n.op_type, n.name, [(i, env.get(i) is not None) for i in n.input]); raise SystemExit(1)
+            if t == "Conv":
+                a = {k.name: k for k in n.attribute}
+                w = init[n.input[1]]; b = init[n.input[2]] if len(n.input) > 2 else np.zeros(w.shape[0], np.float32)
+                if w.shape[0] == 1 and w.shape[1] == 16:
+                    continue
+                groups = a["group"].i if "group" in a else 1
+                strides = list(a["strides"].ints) if "strides" in a else [1, 1]
+                has = n.output[0] in silu
+                out = conv_s2(ins[0], w, b, has) if strides == [2, 2] else conv_s1(ins[0], w, b, has, groups)
+                oname = silu[n.output[0]] if has else n.output[0]
+                env[oname] = out
+                # per-layer check vs ORT fp32 (cumulative: our inputs are our own earlier outputs)
+                rv = vals[oname]
+                e = np.abs(out.to_nchw() - rv).max() / (np.abs(rv).max() + 1e-9)
+                ERR[oname] = max(ERR.get(oname, 0.0), float(e))
+            elif t == "Add":
+                o = FM(ins[0].H, ins[0].W, ins[0].C); o.buf = bf16(ins[0].buf + ins[1].buf); env[n.output[0]] = o
+                USED["add (flat, same layout)"] += 1
+            elif t == "Concat":
+                o = FM(ins[0].H, ins[0].W, sum(i.C for i in ins)); o.buf = np.concatenate([i.buf for i in ins], axis=1)
+                env[n.output[0]] = o; USED["concat (channel slots)"] += 1
+            elif t == "Split":
+                sizes = [int(v) for v in init[n.input[1]]] if len(n.input) > 1 else None
+                c = 0
+                for o_name, s in zip(n.output, sizes):
+                    o = FM(ins[0].H, ins[0].W, s); o.buf = ins[0].buf[:, c:c + s].copy(); env[o_name] = o; c += s
+                USED["split (channel ranges)"] += 1
+            elif t == "Slice":
+                starts, ends = int(init[n.input[1]][0]), int(init[n.input[2]][0])
+                o = FM(ins[0].H, ins[0].W, ends - starts); o.buf = ins[0].buf[:, starts:ends].copy(); env[n.output[0]] = o
+                USED["slice (channel range)"] += 1
+            elif t == "AveragePool":
+                env[n.output[0]] = avgpool2(ins[0])
+            elif t == "MaxPool":
+                env[n.output[0]] = maxpool5(ins[0])
+            elif t == "Resize":
+                env[n.output[0]] = resize2(ins[0])
+            elif n.output[0] in head_tensors or n.input[0] in head_tensors:
+                pass
+        # CPU head from the six head-conv outputs (converted to float NCHW)
+        feed = {h.name: env[h.name].to_nchw() for h in head.get_inputs()}
+        out = head.run(None, feed)[0]
+        rout = vals["output"]
+        def dets(o, thr):
+            d = post_process_yolo([o], 320, 320)
+            return [(int(r[0]), float(r[1]), r[2:6].copy()) for r in d if r[1] >= thr]
+        d_ref, d_emu = dets(rout, 0.6), dets(out, 0.3)
+        def iou(a, b):
+            y1, x1, y2, x2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+            i = max(0, y2 - y1) * max(0, x2 - x1); u = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - i
+            return i / u if u > 0 else 0
+        found = 0
+        for c, s, bx in d_ref:
+            best = max([iou(bx, b2) for c2, s2, b2 in d_emu if c2 == c] or [0])
+            found += best > 0.5
+        tot["found"] += len(d_ref); tot["match"] += found
+        print(f"{os.path.basename(p)}: ref dets {len(d_ref)}, matched (IoU>0.5) {found}; head output max rel err "
+              f"{np.abs(out - rout).max() / (np.abs(rout).max() + 1e-9):.2e}")
+    print(f"TOTAL reference detections {tot['found']}, matched {tot['match']}")
+    print("\nmechanisms used per frame:")
+    for k, v in sorted(USED.items()): print(f"  {k}: {v // NIMG}")
+    errs = sorted(ERR.items(), key=lambda kv: -kv[1])
+    print("\nworst per-layer max rel err vs ORT fp32 (cumulative):")
+    for k, v in errs[:6]: print(f"  {v:.2e}  {k}")
+    print(f"layers checked: {len(ERR)}; median {np.median(list(ERR.values())):.2e}")
+
+
+if __name__ == "__main__":
+    main()
