@@ -48,13 +48,9 @@ section 4). The licence text is `licenses/Apache-2.0-with-LLVM-exception.txt`
 (verbatim from the `mlir_aie` wheel). They are not covered by the project MIT
 licence.
 
-* `tools/xdna1/kernels/unified_gen.py`, `whole_array_table.py`,
-  `whole_array_table_epi.py`, `whole_array_epi.py`, `whole_array_epi_a2.py`,
-  `whole_array_epi_a2c.py`, `whole_array_chain.py`, `whole_array_chainN.py`,
-  `conv3x3_proto.py`, `conv3x3_pair.py`, `conv3x3_pitch.py`, `conv3x3_seg.py`:
-  adapted from the mlir-aie programming example
-  `matrix_multiplication/whole_array` (Copyright (C) 2024-2026 Advanced Micro
-  Devices, Inc.).
+* `tools/xdna1/kernels/unified_gen.py`: adapted from the mlir-aie programming
+  example `matrix_multiplication/whole_array` (Copyright (C) 2024-2026 Advanced
+  Micro Devices, Inc.).
 * `tools/xdna1/kernels/aie/mm_bias_silu_bf16.cc`: adapted from mlir-aie
   `aie_kernels/transformer/mm_activation_epilogue.cc` (Copyright (C) 2026
   Advanced Micro Devices, Inc.).

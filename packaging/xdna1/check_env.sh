@@ -80,5 +80,5 @@ else
   warn "memlock hard limit is ${hl} KB (needs 'unlimited' for NPU buffers)"
 fi
 
-echo "python: $(python3 --version 2>&1) (Makefile uses python3.11)"
+echo "python: $(python3 --version 2>&1)"
 exit $ok

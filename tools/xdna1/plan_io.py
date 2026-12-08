@@ -1,12 +1,13 @@
-"""Serialization of the runtime half of a plan (everything the worker needs, nothing about weights or graph structure) and the artifact container.
+"""Serialization of the runtime half of a plan and the artifact container.
 
-A `model.rai` artifact of the XDNA1 backend is an uncompressed tar with fixed member names:
+A `model.rai` artifact of the XDNA1 backend is an uncompressed tar with fixed names:
   manifest.json   format, source hash, runtime plan, sizes
   model.xclbin    the AIE design (one per model plan, shared by all segments)
   seg<a>_<b>.bin  NPU instruction stream of the layers [a, b)
   weights.bf16    packed weights, little-endian bf16 bit patterns
-  head.onnx       the six head-conv outputs -> [1, 4 + classes, anchors] (DFL / box decode), run on the CPU
+  head.onnx       the six head-conv outputs -> [1, 4 + classes, anchors], CPU decode
 """
+
 import io
 import json
 import os
@@ -22,21 +23,97 @@ _SEG = re.compile(r"^seg(\d+)_(\d+)\.bin$")
 
 
 def runtime_plan(P, heads):
-    steps = [["layer", st[1]] if st[0] == "layer" else ["host", {"kind": st[1].kind, "src": st[1].src, "dst": st[1].dst, "info": st[1].info}] for st in P.steps if st[0] != "special"]
-    regions = {n: {"base": r["base"], "pitch": r["pitch"], "pix": r["pix"]} for n, r in P.regions.items() if "base" in r}
-    # slots without storage (AveragePool outputs folded into the plane passes, the image) are not needed at run time
-    slots = {n: {"level": s.level, "C": s.C, "li": list(s.li), "region": s.region, "c0": s.c0} for n, s in P.slots.items() if s.region in regions}
-    return {"m": P.m, "segments": [list(s) for s in P.segments], "steps": steps, "slots": slots, "regions": regions,
-            "act_elems": int(P.act_elems), "a_elems": int(P.a_elems), "w_elems": int(P.w_elems), "heads": list(heads)}
+    steps = [
+        ["layer", st[1]]
+        if st[0] == "layer"
+        else [
+            "host",
+            {
+                "kind": st[1].kind,
+                "src": st[1].src,
+                "dst": st[1].dst,
+                "info": st[1].info,
+            },
+        ]
+        for st in P.steps
+        if st[0] != "special"
+    ]
+    regions = {
+        n: {"base": r["base"], "pitch": r["pitch"], "pix": r["pix"]}
+        for n, r in P.regions.items()
+        if "base" in r
+    }
+    # Slots without storage (AveragePool outputs folded into plane passes) are omitted.
+    slots = {
+        n: {
+            "level": s.level,
+            "C": s.C,
+            "li": list(s.li),
+            "region": s.region,
+            "c0": s.c0,
+        }
+        for n, s in P.slots.items()
+        if s.region in regions
+    }
+    return {
+        "m": P.m,
+        "segments": [list(s) for s in P.segments],
+        "steps": steps,
+        "slots": slots,
+        "regions": regions,
+        "act_elems": int(P.act_elems),
+        "a_elems": int(P.a_elems),
+        "w_elems": int(P.w_elems),
+        "heads": list(heads),
+    }
 
 
 def load_runtime_plan(d):
-    """JSON dict -> an object with the attributes the worker side reads (segments, steps, slots, regions, *_elems, heads). Validates structure."""
+    """JSON dict -> runtime plan object with structural validation."""
     segs = [tuple(int(v) for v in s) for s in d["segments"]]
-    steps = [("layer", int(x[1])) if x[0] == "layer" else ("host", SimpleNamespace(kind=x[1]["kind"], src=x[1]["src"], dst=x[1]["dst"], info=x[1]["info"])) for x in d["steps"]]
-    slots = {n: SimpleNamespace(level=int(s["level"]), C=int(s["C"]), li=[int(v) for v in s["li"]], region=s["region"], c0=int(s["c0"])) for n, s in d["slots"].items()}
-    regions = {n: {"base": int(r["base"]), "pitch": int(r["pitch"]), "pix": int(r["pix"])} for n, r in d["regions"].items()}
-    P = SimpleNamespace(m=int(d["m"]), segments=segs, steps=steps, slots=slots, regions=regions, act_elems=int(d["act_elems"]), a_elems=int(d["a_elems"]), w_elems=int(d["w_elems"]), heads=list(d["heads"]))
+    steps = [
+        ("layer", int(x[1]))
+        if x[0] == "layer"
+        else (
+            "host",
+            SimpleNamespace(
+                kind=x[1]["kind"],
+                src=x[1]["src"],
+                dst=x[1]["dst"],
+                info=x[1]["info"],
+            ),
+        )
+        for x in d["steps"]
+    ]
+    slots = {
+        n: SimpleNamespace(
+            level=int(s["level"]),
+            C=int(s["C"]),
+            li=[int(v) for v in s["li"]],
+            region=s["region"],
+            c0=int(s["c0"]),
+        )
+        for n, s in d["slots"].items()
+    }
+    regions = {
+        n: {
+            "base": int(r["base"]),
+            "pitch": int(r["pitch"]),
+            "pix": int(r["pix"]),
+        }
+        for n, r in d["regions"].items()
+    }
+    P = SimpleNamespace(
+        m=int(d["m"]),
+        segments=segs,
+        steps=steps,
+        slots=slots,
+        regions=regions,
+        act_elems=int(d["act_elems"]),
+        a_elems=int(d["a_elems"]),
+        w_elems=int(d["w_elems"]),
+        heads=list(d["heads"]),
+    )
     for h in P.heads:
         if h not in slots:
             raise ValueError(f"head tensor {h} not in the plan")
@@ -52,25 +129,42 @@ def load_runtime_plan(d):
 
 
 def pack(path, manifest, xclbin, streams, weights_u16, head_onnx):
-    """streams: {(a, b): bytes}; writes the tar atomically (temp file + rename)"""
-    members = [("manifest.json", json.dumps(dict(manifest, format=FORMAT), sort_keys=True).encode()), ("model.xclbin", xclbin)]
+    """Write model.rai tar atomically (temp file + rename)."""
+    manifest_bytes = json.dumps(dict(manifest, format=FORMAT), sort_keys=True).encode()
+    members = [
+        ("manifest.json", manifest_bytes),
+        ("model.xclbin", xclbin),
+    ]
     members += [(f"seg{a}_{b}.bin", data) for (a, b), data in sorted(streams.items())]
-    members += [("weights.bf16", np.ascontiguousarray(weights_u16, dtype="<u2").tobytes()), ("head.onnx", head_onnx)]
+    members += [
+        ("weights.bf16", np.ascontiguousarray(weights_u16, dtype="<u2").tobytes()),
+        ("head.onnx", head_onnx),
+    ]
     tmp = path + ".tmp"
     with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tf:
         for name, data in members:
-            ti = tarfile.TarInfo(name); ti.size = len(data); ti.mtime = 0; ti.mode = 0o600; ti.uid = ti.gid = 0; ti.uname = ti.gname = ""
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            ti.mtime = 0
+            ti.mode = 0o600
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
             tf.addfile(ti, io.BytesIO(data))
     os.replace(tmp, path)
 
 
 def read(path):
-    """-> (manifest, {member name: bytes}); refuses unknown members, links, oversize members, path tricks"""
+    """Read model.rai -> (manifest, {member name: bytes}); rejects bad members."""
     out = {}
     with tarfile.open(path, "r") as tf:
         for ti in tf:
             name = ti.name
-            ok = name in ("manifest.json", "model.xclbin", "weights.bf16", "head.onnx") or _SEG.match(name)
+            ok = name in (
+                "manifest.json",
+                "model.xclbin",
+                "weights.bf16",
+                "head.onnx",
+            ) or _SEG.match(name)
             if not (ok and ti.isfile()) or ti.size > MAX_MEMBER_BYTES or name in out:
                 raise ValueError(f"unexpected artifact member {name!r}")
             out[name] = tf.extractfile(ti).read()

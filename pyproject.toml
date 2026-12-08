@@ -56,10 +56,3 @@ select = ["E", "F", "I", "UP"]
 # Pinned stock Frigate sources for contract tests: third-party code that
 # must not be reformatted (mirrors sonar-project.properties exclusions).
 "tests/upstream/**" = ["E", "F", "I", "UP"]
-
-# XDNA1 bring-up tooling: research scripts in a deliberately dense style
-# (one-line statements, long lines). Style, import order and py312 upgrades are
-# not enforced there; pyflakes (F) stays on for everything except the kernel
-# generators, which are adapted from mlir-aie examples and keep their imports.
-"tools/xdna1/**" = ["E", "I", "UP"]
-"tools/xdna1/kernels/**" = ["E", "F", "I", "UP"]
