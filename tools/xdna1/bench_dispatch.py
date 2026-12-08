@@ -43,11 +43,11 @@ def burst(d, K):
     rs = [d["k"](3, d["bi"], d["n"], *d["bos"]) for _ in range(K)]
     for r in rs: r.wait()
     return (time.perf_counter()-t)/K
-for K in (1, 4, 16, 64, 140):
+for K in (140,):
     ts = [burst(A, K) for _ in range(20)]
     print(f"A burst K={K:3d} per-run: " + stats(ts))
 print("B relaunch, no host sync :", stats(timeit(lambda: run(B))))
-for K in (1, 16, 140):
+for K in (140,):
     ts = [burst(B, K) for _ in range(20)]
     print(f"B burst K={K:3d} per-run: " + stats(ts))
 
@@ -61,3 +61,27 @@ cpu_wall(lambda: [run(B) for _ in range(500)], "B 500 sync relaunches ")
 cpu_wall(lambda: burst(B, 500),                 "B 500 queued, wait end")
 cpu_wall(lambda: [run(A) for _ in range(2000)], "A 2000 sync relaunches")
 cpu_wall(lambda: burst(A, 2000),                "A 2000 queued, wait end")
+
+# --- host CPU: this process plus kernel worker threads of the amdxdna job scheduler (lower bound:
+# workqueue threads are only counted while their comm shows the amdxdna workqueue name)
+import glob, os
+TICK = os.sysconf("SC_CLK_TCK")
+def kw_ticks():
+    tot = 0
+    for p in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            d = open(p).read(); comm = d[d.index("(")+1:d.rindex(")")]
+            if "amdxdna" in comm:
+                f = d[d.rindex(")")+2:].split(); tot += int(f[11]) + int(f[12])
+        except (OSError, ValueError):
+            pass
+    return tot / TICK
+def host_cpu(fn, label, n):
+    k0, p0, w0 = kw_ticks(), time.process_time(), time.perf_counter()
+    fn()
+    k1, p1, w1 = kw_ticks(), time.process_time(), time.perf_counter()
+    print(f"{label}: wall {1e3*(w1-w0):7.0f} ms  python {1e3*(p1-p0):6.0f} ms CPU  amdxdna kworkers >= {1e3*(k1-k0):5.0f} ms CPU  "
+          f"=> {1e6*((p1-p0)+(k1-k0))/n:5.1f} us CPU/dispatch")
+host_cpu(lambda: burst(A, 20000), "A 20000 queued ", 20000)
+host_cpu(lambda: [run(A) for _ in range(20000)], "A 20000 synchr.", 20000)
+host_cpu(lambda: burst(B, 5000), "B  5000 queued ", 5000)

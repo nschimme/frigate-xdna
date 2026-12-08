@@ -49,7 +49,7 @@ Workload sizes computed from the example sources (default 32x32 shapes):
   int8)** of kernel time, ~6x the single-core example. At that rate the 2.9 GMAC model is ~4 ms of
   pure NPU time; a real design will land lower (SiLU, requant, 3x3 s2, concat/slice, DMA).
 
-## Host CPU cost while the NPU works (same benchmark, `time.process_time`)
+## Host CPU cost while the NPU works (same benchmark, `time.process_time`; Python process only)
 | case | process CPU per dispatch |
 |---|---|
 | B (600 us kernels), synchronous | ~60 us (8% of one core) |
@@ -62,18 +62,67 @@ does not lower CPU time. 140 dispatches/frame => ~5-12 ms of CPU per frame, vers
 time for the model on one CPU thread (the 8-thread run uses more total CPU time for 11.7 ms wall).
 So even a naive layer-by-layer design offloads several-fold, and fusion reduces it further.
 
-## Implication (goal: free CPU/GPU for heavier models; latency is secondary)
-- Gate = NPU sustains Frigate's frame rate for this model at a small fraction of a core, with
-  detections matching the CPU reference. Not "beats 11.7 ms".
-- Layer-by-layer *with one host dispatch per layer* is expensive in CPU time (see above) and 22 ms
-  synchronous wall time; **fusing into few dispatches is still the target**, and multi-column
-  designs make the compute side plausible.
-- Whether a single dispatch can sequence many layers/configs: `basic/reconfiguration` demonstrates
-  full-ELF dispatches that reconfigure and run several designs from one host submission, but its lit
-  test requires **NPU2**; NPU1 support is unverified.
+Caveat: this counts only the Python process. Reading amdxdna kernel-worker threads from `/proc`
+returned 0 (not credible; workqueue threads are shared/renamed) and a system-wide `/proc/stat` delta
+was swamped by ~4-5 CPU-s/s of unrelated host load. A later 20,000-dispatch run gave 33 us
+(synchronous), 70 us (queued, 100 us kernels) and 108 us (queued, 600 us kernels) of Python CPU per
+dispatch; kernel-side cost is **unmeasured**. A native (C++) submitter would likely cost less.
+
+## Numerics: int8 PTQ fails on this SiLU model, bf16 works (CPU-only emulation)
+`tools/xdna1/emulate_int8.py`: fake-quant (QuantizeLinear/DequantizeLinear and bf16 Cast) inserted in
+the ONNX graph, run on ORT CPU. Quantization points: model input, every Conv output, every SiLU
+output, Add/Concat outside the detect head; detect-head decode (`/model.29/` Add/Concat) and the
+DFL conv stay float. Calibration: 6 COCO val images; evaluation: 6 *different* images; comparison
+against the fp32 model's own detections (score >= 0.6, same class, IoU > 0.5), **not ground truth**.
+Only 12 reference detections, so treat as a go/no-go signal, not an accuracy figure.
+
+| weights | activations | matched / 12 |
+|---|---|---|
+| per-tensor pow2 int8 (shift-only requant) | int8 pow2 | **0** |
+| per-channel int8 | int8 (pow2 or float scale; 99.99/99.9/99.5/99 percentile clip) | **3 / 2 / 0** |
+| per-channel int8 | float (unquantized) | 12 |
+| bf16 | bf16 | **12** (mean score error 0.0000) |
+| per-channel int8 | bf16 | 12 |
+
+- Per-channel int8 *weights* are fine; the loss comes from int8 *activations*: no single tensor is
+  responsible (median single-point box error 0.009 px, summing to ~6 px over ~320 points), and
+  tighter clipping makes it worse. This reproduces dbro's "zero detections" finding for plain int8.
+- The AIE2 library kernels are also unsigned-output ReLU style: `conv2dk3_i8` computes
+  `(sum + (1 << (scale-1))) >> scale` and clamps to [0, 255], so SiLU's negative values would need a
+  signed-output kernel variant, and the only SiLU kernel in `aie_kernels/activation/` is bf16/tanh-based.
+- Conclusion: **use bf16 for activations and weights** (or retrain/QAT with ReLU6, out of scope).
+  Not bit-exact; ORT rounds half-to-even and accumulates in fp32, close to AIE2 bf16 MACs with fp32
+  accumulation, but a bit-exact golden model is still to be written.
+
+## bf16 GEMM throughput on NPU1 (`tools/xdna1/bench_gemm.py`, mlir-aie `whole_array`, 4 columns)
+| dtype | shape | p50 (incl. dispatch) | throughput | check |
+|---|---|---|---|---|
+| bf16 -> f32 | 1024x1024x1024 | 1674 us | **1.28 TOPS** | max rel err 9e-7 vs bf16 reference |
+| i8 -> i32 | 1024x1024x1024 | 1818 us | 1.18 TOPS | exact |
+
+bf16 is not penalized relative to int8 in this design. Model as GEMMs (`tools/xdna1/gemm_shapes.py`):
+5.76 GFLOP/frame; output rows M = H*W: 51 convs at M=1600, 51 at M=400, 31 at M=100, 5 at M=6400;
+only 6 grouped convs (groups=4). At 25/50/75% of 1.28 TOPS: **18 / 9 / 6 ms** of NPU compute, before
+im2col/layout costs, SiLU (bf16 kernel exists) and per-layer dispatch (~100 us queued x 140 = ~14 ms
+if not fused).
+
+## Gate (assumed target; change if needed)
+>= 30 inferences/s sustained at < 5% of one CPU core system-wide (host dispatch cost included),
+detections matching the fp32 CPU reference on a held-out set. Current estimate: compute alone fits;
+dispatch count and host CPU per dispatch are what must come down (fusion or full-ELF chaining).
+
+## Architecture question (reframed)
+`ml/resnet/layers_conv2_x` already chains ~10 convs in one dispatch on NPU1, so layer chaining is
+demonstrated. The open question is temporal reuse: 140 convs and ~10 MB of bf16 weights (20.6 MB fp32
+/ 2) cannot all be resident as a spatial pipeline. Can the same workers loop over a layer table with
+shapes/scales as runtime parameters and weights streamed by the runtime sequence? To investigate
+(grep npu1-tested examples for runtime parameters / `GlobalBuffer`), together with the usable NPU1
+column count (`aie.iron.device`). Conv-as-GEMM needs im2col (3x3 expands K by 9) or direct-conv kernels.
 
 ## Open
-- NPU1 support for full-ELF multi-configuration dispatch (the `reconfiguration` modes).
-- Controlled test for context-switch cost (A/B alternation was inconsistent: 217 us vs 675 us).
-- Per-channel requantization and int8 SiLU on AIE2 (OGX research is a reference, not a dependency).
-- A fused YOLOv9-s block (3x3 conv + SiLU + requant) vs the CPU reference.
+- Throughput measured with different timers across examples (bottleneck: test.py "NPU time";
+  resnet: harness "NPU" time, wall 456 us): the ~690 GMAC/s resnet figure is kernel time only and the
+  "6x" comparison mixes harnesses. Re-time both with the same `bench_dispatch.py` timer.
+- Runtime-parameter / table-driven layer loop; usable NPU1 columns.
+- Context-switch cost between resident designs (A/B alternation was inconsistent).
+- A fused bf16 conv3x3 + SiLU block on NPU1 vs the CPU reference; then a bit-exact golden model.
