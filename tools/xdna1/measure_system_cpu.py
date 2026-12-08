@@ -6,7 +6,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1"); os.environ.setdefault("OMP_N
 import numpy as np, onnx, onnxruntime as ort, cv2, pyxrt
 from onnx import shape_inference, utils
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import plan, plan_model, plan_exec, postproc
+import plan, plan_model, plan_exec, postproc, hostpass
 
 xb, sdir = sys.argv[1], sys.argv[2]; NF = int(sys.argv[3]) if len(sys.argv) > 3 else 300; REP = int(sys.argv[4]) if len(sys.argv) > 4 else 3
 MODEL = os.environ.get("MODEL", "/model/yolov9-s-v22-best_320.onnx"); IMGS = sorted(glob.glob(os.path.join(os.environ.get("IMAGES", "/images"), "*.jpg")))[:8]
@@ -57,6 +57,29 @@ def frame(x):
     pull([rng_region(t) for t in heads])
     out = head.run(None, {h.name: ex.get(h.name).transpose(2, 0, 1)[None] for h in head.get_inputs()})[0]
     last_out[0] = postproc.post_process_nms_yolo(out, 320, 320, 0.4)
+HP = hostpass.HostPasses(P, dev16)
+def dst_rngs(hp):
+    if hp.kind.startswith("planes"):
+        n = hp.info["pix"] * (32 if hp.kind == "planes_img" else len(P.slots[hp.src].li)); return [(hp.info["E"], n), (hp.info["O"], n)]
+    return [rng_region(hp.dst)]
+def frame_native(x, want_out=False):
+    img = np.ascontiguousarray(x[0].transpose(1, 2, 0)); steps = P.steps; i = 0
+    while i < len(steps):
+        st = steps[i]
+        if st[0] == "host":
+            hp = st[1]
+            if hp.kind != "planes_img":
+                off, n = rng_region(hp.src); bC.sync(FROM, n * 2, off * 2)
+            HP.run(hp, img)
+            for off, n in dst_rngs(hp): bC.sync(TO, n * 2, off * 2)
+            i += 1; continue
+        j = i
+        while j < len(steps) and steps[j][0] == "layer": j += 1
+        seg = (steps[i][1], steps[j - 1][1] + 1); r = k(3, streams[seg][0], streams[seg][1], bA, bW, bC); r.wait(); i = j
+    for t in heads: off, n = rng_region(t); bC.sync(FROM, n * 2, off * 2)
+    out = head.run(None, {h.name: HP.unpack(h.name) for h in head.get_inputs()})[0]
+    d = postproc.post_process_nms_yolo(out, 320, 320, 0.4)
+    return (out, d) if want_out else None
 def kt_ticks():
     """CPU ticks of all kernel threads (children of kthreadd: kworker, ksoftirqd, irq/*, ...) -- needs a shared pid namespace (podman --pid=host)"""
     tot = 0
@@ -77,15 +100,21 @@ def run(label, fn, n):
     s1 = snap(); return (s1[0] - s0[0], s1[1] - s0[1]), time.perf_counter() - t0
 def idle(dur):
     s0, t0 = snap(), time.perf_counter(); time.sleep(dur); s1 = snap(); return (s1[0] - s0[0]) / (time.perf_counter() - t0)
-res = {"npu": [], "ort1": [], "ort4": []}
+# detection check of the native path against ORT fp32
+ious, ds, nref = [], [], 0
+for x in frames:
+    out, _ = frame_native(x, True); ref = ort1.run(None, {"images": x})[0]
+    r = postproc.dets(ref, 0.6); i_, d_ = postproc.match_stats(r, postproc.dets(out, 0.3)); ious += i_; ds += d_; nref += len(r)
+print(f"native path vs ORT fp32 on {len(frames)} frames: {int((np.array(ious) > 0.5).sum())}/{nref} reference detections matched, IoU mean {np.mean(ious):.3f} min {np.min(ious):.3f}, |score delta| max {np.max(ds):.3f}")
+res = {"npu": [], "native": [], "ort1": [], "ort4": []}
 for rep in range(REP):
-    for label, fn in (("npu", frame), ("ort1", lambda x: ort1.run(None, {"images": x})), ("ort4", lambda x: ort4.run(None, {"images": x}))):
+    for label, fn in (("npu", lambda x: frame(x)), ("native", frame_native), ("ort1", lambda x: ort1.run(None, {"images": x})), ("ort4", lambda x: ort4.run(None, {"images": x}))):
         ir = idle(5.0)
         (kt, me), wall = run(label, fn, NF); kt_net = (kt - ir * wall) / NF; me = me / NF
         res[label].append((me, kt_net, wall / NF * 1e3)); print(f"rep {rep} {label:5s}: own process {me:6.1f} core-ms/frame | kernel threads net {kt_net:6.2f} core-ms/frame (idle kthread rate {ir:5.1f} ms/s) | wall {wall / NF * 1e3:5.1f} ms/frame", flush=True)
 print("== medians over", REP, "repeats ==")
-for label in ("npu", "ort1", "ort4"):
-    print(f"  {label:5s}: own process {np.median([a for a, _, _ in res[label]]):6.1f} core-ms + kernel threads {np.median([b for _, b, _ in res[label]]):5.2f} core-ms per frame; wall {np.median([c for _, _, c in res[label]]):5.1f} ms")
+for label in ("npu", "native", "ort1", "ort4"):
+    print(f"  {label:6s}: own process {np.median([a for a, _, _ in res[label]]):6.1f} core-ms + kernel threads {np.median([b for _, b, _ in res[label]]):5.2f} core-ms per frame; wall {np.median([c for _, _, c in res[label]]):5.1f} ms")
 print("== soak (NPU path, all repeats) ==")
 for s, v in seg_log.items():
     v = np.array(v) * 1e3; t = len(v) // 3; print(f"  segment {s[0]:3d}..{s[1]:3d}: median {np.median(v):6.2f} ms, p99 {np.percentile(v, 99):6.2f}; first third {np.median(v[:t]):6.2f} last third {np.median(v[-t:]):6.2f}")

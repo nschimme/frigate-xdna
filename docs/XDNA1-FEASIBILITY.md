@@ -784,8 +784,24 @@ Against ORT on this CPU: **47 core-ms (1 thread) / 62-65 core-ms (4 threads, 16-
 - Production requirements for the sidecar: zero the arena once at buffer allocation (XRT does not promise zeroed buffers); head-decode ORT single-threaded with `session.intra_op.allow_spinning=0`; BLAS/OpenMP threads set to 1 (env or threadpoolctl) in the worker launch, otherwise spinning worker threads inflate CPU by tens of times
   (the 850 core-ms artefact); block on the NPU (the XRT wait blocks, 1.0 core-ms per frame over eight waits).
 
+### Host passes: profile and native implementation (`profile_host.py`, `hostpass.c/.py`, `test_hostpass.py`)
+Profile of the numpy host passes (median ms/frame, 11 passes + head, 18.4 ms total): **range syncs are negligible (<= 0.15 ms per pass, 0.4 ms in all)**; the cost is numpy compute (~11 ms: per-channel Python loops in the stored<->logical maps, fp32 temporaries) and bf16 <-> fp32 conversion (~5 ms). Per pass: planes_img 0.9, planes 2.7,
+planes_avg 2.2 / 1.6 / 1.1, maxpool 1.3 / 0.8 / 0.8, resize 1.4 / 2.7, head readback + unpack 1.6, ORT head decode 1.3, NMS 0.1.
+**Native passes** (`hostpass.c`, gcc -O3 -march=x86-64-v3, ctypes front end): all passes work in place on the bf16 arena (no fp32 detour): parity planes with the fused 2x2 AvgPool, image planes, 5x5 max-pool, nearest resize (the channel gather for Add duplicates / pad channels is a per-slot index vector), and head unpack straight to NCHW float32.
+**Bit-exact with the numpy executor on every host pass of the real plan, including whole-destination-range comparison (no stray writes), and on all six head unpacks** (`test_hostpass.py`; `tests/unit/test_xdna1_hostpass.py` runs it when gcc and `MODEL` are present).
+**Result (300 frames x 3 interleaved repeats, production path, own-process CPU / kernel threads / wall):**
+
+| path | own-process core-ms | kernel threads | wall ms/frame |
+|---|---|---|---|
+| NPU, numpy host passes | 22.0 | 0.5 | 55.5 |
+| **NPU, native host passes** | **6.0** | **0.9** (noise range -0.3..+2.0) | **39.4 (~25 fps)** |
+| ORT 1 thread | 45.8 | 0.5 | 45.9 |
+| ORT 4 threads | 58.8 | -0.3 | 18.9 |
+
+**The NPU path now uses ~7.6x fewer core-ms than 1-thread ORT and ~9.8x fewer than 4-thread ORT, at lower wall latency than 1-thread ORT (39 vs 46 ms).** Detections of the native path vs ORT fp32: 3/3 on the 8 measurement frames (IoU 0.998, score delta <= 0.002); the numpy path it is bit-identical to matched 13/13 on 16 frames. Soak unchanged (no drift, p99 within ~25% of the median).
+What remains in the 6 core-ms: ORT head decode ~1.3, NMS and unpacking ~0.5, range syncs ~0.4, Python overhead and the remaining native passes (~1 ms of C in total).
+
 ### Remaining
-1. Profile the host passes per pass (`planes_img`, planes 160->80, 3 x planes_avg, 3 x maxpool, 2 x resize, head readback, head decode; sync vs bf16 conversion vs compute); `planes_img` range-syncs ~13 MB per frame for 3 real channels. Native bf16 in place on the mapped buffer is likely the fix. Check whether the 2x nearest resize can become a repeated-pixel A walk.
-2. Throughput: two arenas so frame B's segments run while frame A's host passes do.
-3. Tuning of the slow levels (40x40 3x3 15 ms, 20x20 3x3 9.6 ms); extend the SiLU sweep to +-128.
-4. A runnable sidecar wired into the frigate-xdna manager (NPU1 target profile, weights packed at prepare time, segment streams as artifacts).
+1. Throughput: two arenas so frame B's segments run while frame A's host passes do (host passes now ~2-3 ms of the 39 ms wall, so the gain is small; the NPU's 34 ms of segments dominates). The real lever for fps is now the NPU time itself: tune the slow levels (40x40 3x3 15 ms, 20x20 3x3 9.6 ms), extend the SiLU sweep to +-128.
+2. Check whether the 2x nearest resize can become a repeated-pixel A walk (it is now ~1 ms of native work, so low priority).
+3. A runnable sidecar wired into the frigate-xdna manager (NPU1 target profile, weights packed at prepare time, segment streams as artifacts, the native host passes compiled in the image).
