@@ -5,5 +5,9 @@ D=$(cd "$(dirname "$0")" && pwd)
 PY=python3
 for P in "$D/python.path" "$D/../../../../tools/xdna1/python.path"; do [ -r "$P" ] && { PY=$(head -n1 "$P"); break; }; done
 SRC=$(cd "$D/../../.." && pwd)
-export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}" HOSTPASS_BUILD="${HOSTPASS_BUILD:-/tmp}"
+# PYTHONPATH outranks the interpreter's own site-packages: only use the package's
+# parent when it holds nothing else (a checkout's src/); otherwise frigate_xdna
+# must be installed in the worker interpreter.
+[ "$(ls -A "$SRC" | grep -v -e __pycache__ -e '\.egg-info$')" = frigate_xdna ] && export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}"
+export HOSTPASS_BUILD="${HOSTPASS_BUILD:-/tmp}"
 exec "$PY" -m frigate_xdna.backends.xdna1.fxdna_worker_xdna1 "$@"

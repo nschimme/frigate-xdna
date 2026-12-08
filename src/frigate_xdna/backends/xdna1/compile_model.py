@@ -29,8 +29,6 @@ from . import make_artifact, plan_model
 MAX_XCLBIN_METADATA_DIFF = 128
 UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # mapped to UNSUPPORTED_CONTRACT
 HERE = os.path.dirname(os.path.abspath(__file__))
-# Directory holding the `frigate_xdna` package: the generator subprocess needs it.
-_SRC_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
 def identity():
     """Cache key inputs: planner/generator/kernel sources and toolchain versions."""
@@ -96,7 +94,7 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
         cwd=d,
         capture_output=True,
         text=True,
-        env=dict(os.environ, PYTHONHASHSEED="0", PYTHONPATH=_SRC_ROOT),
+        env=dict(os.environ, PYTHONHASHSEED="0"),  # inherits PYTHONPATH
     )
     with open(os.path.join(d, "build.log"), "w") as fp:
         fp.write(r.stdout + r.stderr)

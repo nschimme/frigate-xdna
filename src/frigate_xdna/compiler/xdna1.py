@@ -30,6 +30,24 @@ _PKG = os.path.abspath(
 # Directory containing the `frigate_xdna` package: the compile child imports
 # the planner/generator through it (python -m), it is not run by file path.
 _SRC_ROOT = os.path.abspath(os.path.join(_PKG, "..", "..", ".."))
+
+
+def child_env_pythonpath() -> dict:
+    """PYTHONPATH entry that makes `frigate_xdna` importable in a child
+    interpreter, or {}.
+
+    PYTHONPATH outranks the child's own site-packages, so it is only set
+    when the package's parent holds nothing but `frigate_xdna` (a checkout's
+    src/). In a shared site-packages it would shadow the toolchain/worker
+    environment's numpy/onnx; there `frigate_xdna` must be installed in the
+    child environment instead.
+    """
+    try:
+        names = {n for n in os.listdir(_SRC_ROOT)
+                 if n != "__pycache__" and not n.endswith(".egg-info")}
+    except OSError:
+        return {}
+    return {"PYTHONPATH": _SRC_ROOT} if names == {"frigate_xdna"} else {}
 _COMPILE_MODULE = "frigate_xdna.backends.xdna1.compile_model"
 
 
@@ -85,7 +103,7 @@ class Xdna1Config:
                 capture_output=True,
                 text=True,
                 timeout=120,
-                env=dict(os.environ, PYTHONPATH=_SRC_ROOT),
+                env=dict(os.environ, **child_env_pythonpath()),
             )
             if r.returncode != 0:
                 raise RuntimeError(
@@ -173,7 +191,7 @@ class Xdna1CompileJob:
             "HOME": self._workdir,
             "TMPDIR": self._workdir,
             "PYTHONHASHSEED": "0",
-            "PYTHONPATH": _SRC_ROOT,
+            **child_env_pythonpath(),
             "VIRTUAL_ENV": os.path.dirname(os.path.dirname(self._cfg.python)),
         }
         tail, done = [], {}

@@ -240,3 +240,23 @@ class TestSupervisorSelection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestChildPythonPath(unittest.TestCase):
+    def test_only_a_dedicated_src_dir_is_put_on_pythonpath(self):
+        from unittest import mock
+
+        from frigate_xdna.compiler import xdna1
+
+        def run(names):
+            with (
+                mock.patch.object(xdna1.os, "listdir", return_value=names),
+            ):
+                return xdna1.child_env_pythonpath()
+
+        self.assertEqual(
+            run(["frigate_xdna", "__pycache__", "x.egg-info"]),
+            {"PYTHONPATH": xdna1._SRC_ROOT},
+        )
+        # shared site-packages: would shadow the child's own numpy/onnx
+        self.assertEqual(run(["frigate_xdna", "numpy", "onnx"]), {})
