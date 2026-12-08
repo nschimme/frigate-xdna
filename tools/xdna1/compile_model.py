@@ -1,0 +1,77 @@
+"""ONNX -> model.rai for the XDNA1 backend: plan, one instruction stream per NPU segment (kernels/unified_gen.py, needs the mlir-aie / Peano toolchain of the running interpreter), pack.
+Never touches the NPU. Streams are built `jobs` at a time into private work dirs; every build must emit the identical xclbin (the design depends only on the plan), otherwise the compile fails.
+usage: compile_model.py SOURCE.onnx WORKDIR OUT.rai [JOBS]     prints one JSON line per phase to stdout (the job manager reads them)"""
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+import numpy as np
+import onnx
+from onnx import shape_inference
+
+# Builds of one plan differ only in xclbin build metadata (header timestamps / UUIDs, ~60 bytes measured); anything beyond this many bytes is a different design.
+MAX_XCLBIN_METADATA_DIFF = 128
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import make_artifact
+import plan_model
+
+
+def say(phase, **kw):
+    print(json.dumps(dict(phase=phase, t=round(time.time(), 1), **kw)), flush=True)
+
+
+def build_stream(args, seg, workdir):
+    a, b = seg
+    d = os.path.join(workdir, f"seg{a}_{b}"); os.makedirs(d, exist_ok=True)
+    xb, ib = os.path.join(d, "design.xclbin"), os.path.join(d, "insts.bin")
+    cmd = [sys.executable, os.path.join(HERE, "kernels", "unified_gen.py"), "--dev", "npu", "--layers", args["layers"], "--a-elems", str(args["a_elems"]), "--w-elems", str(args["w_elems"]),
+           "--act-elems", str(args["act_elems"]), "--sink-base", str(args["sink"]), "-m", "128", "--segment", f"{a}:{b}", f"--xclbin-path={xb}", f"--insts-path={ib}"]
+    r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, env=dict(os.environ, PYTHONHASHSEED="0"))
+    open(os.path.join(d, "build.log"), "w").write(r.stdout + r.stderr)
+    if r.returncode != 0 or not os.path.exists(ib) or not os.path.exists(xb):
+        raise RuntimeError(f"stream build {a}:{b} failed (rc {r.returncode}): {(r.stderr or r.stdout)[-400:]}")
+    return seg, xb, ib
+
+
+def main(src, workdir, out, jobs=4):
+    os.makedirs(workdir, exist_ok=True)
+    t0 = time.time()
+    model = shape_inference.infer_shapes(onnx.load(src))
+    say("PLANNING")
+    P = plan_model.build(model, 128)
+    errs = plan_model.check(P)
+    if errs:
+        raise SystemExit(f"plan static check failed: {errs[:3]}")
+    args = plan_model.generator_args(P)
+    say("PLANNED", layers=len(P.layers), segments=len(P.segments))
+    streams, xclbins = {}, {}
+    with cf.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as ex:
+        for seg, xb, ib in ex.map(lambda s: build_stream(args, s, workdir), P.segments):
+            streams[seg], xclbins[seg] = ib, xb
+            say("STREAM", segment=list(seg))
+    first = xclbins[P.segments[0]]
+    ref = np.fromfile(first, dtype=np.uint8)
+    worst = 0
+    for seg, x in xclbins.items():
+        other = np.fromfile(x, dtype=np.uint8)
+        if other.size != ref.size:
+            raise SystemExit(f"segment {seg}: xclbin size differs ({other.size} vs {ref.size})")
+        worst = max(worst, int(np.count_nonzero(other != ref)))
+    if worst > MAX_XCLBIN_METADATA_DIFF:
+        raise SystemExit(f"segment builds produced different designs ({worst} differing xclbin bytes; only build metadata / UUIDs may differ)")
+    digest = hashlib.sha256(ref.tobytes()).hexdigest()
+    sdir = os.path.join(workdir, "streams"); os.makedirs(sdir, exist_ok=True)
+    for (a, b), ib in streams.items():
+        os.replace(ib, os.path.join(sdir, f"seg{a}_{b}.bin"))
+    say("PACKING")
+    mf = make_artifact.build_artifact(src, first, sdir, out)
+    say("DONE", wall_s=round(time.time() - t0, 1), source_sha256=mf["source_sha256"], xclbin_sha256=digest, xclbin_metadata_diff_bytes=worst, artifact_bytes=os.path.getsize(out))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 4)
