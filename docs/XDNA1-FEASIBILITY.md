@@ -586,11 +586,35 @@ This is the first hardware run of the complete per-layer mechanism: tap walk + f
 Not yet covered: the emulator's golden tensors regenerated with BLK = 512 (this test used a direct CPU conv), a slotted narrow producer (pitch > C, tile-granular drain), a layer with C_out = 48,
 N_pad > 128 (R-way split), stride-2 / resize / pool / Add / Concat on hardware in the same dispatch, and the full table with taps.
 
+### Residual Add as channel slots + duplicated weight rows (`tools/xdna1/add_linear.py`, `layout_emulator_add_slots.py`)
+`core_dma_channels_in = 2` (A and B already use both), so a second input stream into the epilogue cannot be placed, and every Add sums activated tensors, so it cannot fold into a
+producer's GEMM. Since conv(x + y) = conv(x) + conv(y), the Add can instead be stored as adjacent channel slots [x | y] with the consumer's weight rows duplicated.
+- CPU check: **all 30 Adds (outside the head) have only linear consumers** (30 3x3 convs and 30 1x1 convs, through Concat/Resize/AvgPool where present; 0 non-linear), chains go up to 3 terms.
+- Emulator (Add as slots, Concat-like planning, logical-channel index per stored channel, weights gathered with `w[:, li]`): with exact-width drains (`DRAIN=none`) fp32 on 2 frames
+  gives **every layer <= 3.4e-5 and IoU 1.000**, so the arithmetic is right. Cost: conv MACs grow **14.9%** (3.31 vs 2.88 GMAC, dense-grouped counting).
+- Two problems found. (1) With tile-granular padded drains the nested Add/Concat regions clobber already-written slots (8 violations, errors O(1)): slot widths need to be multiples
+  of 32 (pad channels with zero weight rows) or an order guarantee. (2) **43 3x3 convs (and 14 1x1) now read from a slot** (pixel pitch != own C; it was 2 3x3 readers before), because
+  the summand `x` is also the block's 3x3 input. Those 3x3 readers lose "3*Cin contiguous": options are draining `x` twice (own contiguous region + slot, +1 C BD per row block and
+  one extra write of that tensor) or reading the full pitch with zero weight rows (K and MACs x pitch/C on 43 large layers, ~+40% frame GEMM). Drain-twice looks right; not built.
+
+### A fed from 2 shims on the tap layers (`conv3x3_pair.py --a-shims 2`)
+Three fills per step are enough (one per dy covering both row blocks: sizes (3*Cin/32, 2m, 32); instruction stream 25.6 KB vs 34.6 KB), correctness identical (layer errors 3.9e-3 / 1.9e-3, 0 non-zero border
+values, 50 runs 0 mismatches), but **829 us per layer vs 578 us with 4 A shims (+43%)** on the 40x40x128 3x3 pair: the 3x3 layers move 9x the A data and become A-bandwidth-bound.
+So `a_shims = 2` (which is what frees a column-2 copy path) cannot be used for the whole frame; 81 of the 139 layers are 3x3. The in-dispatch-copy plan conflicts with tap-layer
+speed; options to price: (a) a_shims = 4 GEMM xclbin plus a separate copy xclbin, ~10 copy dispatches + 11 GEMM segments per frame (host CPU ~1.7 ms at ~80 us per dispatch, plus
+hw-context switch cost, unmeasured); (b) a_shims = 2 for everything (~+43% on 3x3 layers); (c) a second GEMM xclbin variant with 2 A shims + copy fifo used only for the few layers
+adjacent to copies; (d) CPU strided copies (~4.5 MB per frame, but the NPU must finish the producing layer first, so dispatches split anyway).
+(Run-to-run noise: the same 4-shim pair measured 679, 578 and 563 us/layer in three sessions on this loaded host.)
+
+### Steady state without re-zeroing the arena
+`bench_pair.py` with `ZERO_ONCE=1`: arena zeroed once at allocation, then **300 frames with changing inputs**, no further zeroing: worst per-layer rel err 5.1e-3, **0 non-zero border/spill
+values on every frame** (both 3x3 layers). The in-epilogue mask is the only re-zero and works in steady state.
+
 ### Remaining
-1. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair's tensors against the emulator's golden ones; test a slotted narrow producer feeding a 3x3 slot reader
-   (the `/m/model.2` case) and a 48-channel layer (pitch 64 with zero weight rows).
-2. Table generator: per-layer modes (identity for the 6 head convs), taps + mask in the table path, `alloc_table.json` (pitch, slots, strided A walks), active-tile mask / scratch sink for pad
-   tiles (A is broadcast across a row's four columns; a skipping column must still acquire/release those A tiles), residual Add input, SPPF / AvgPool special cases, in-dispatch stride-2 /
-   resize copies on columns 2-3 with `a_shims = 2` (checking BD / channel budgets with the tap walk's three fills), 2 stride-2 3x3 layers split into R N=128 entries.
-3. Pipeline the epilogue loop (stock `mm_lut_rows` delayed store) to recover part of the 2.5 ms at m=128.
-4. Read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits before writing legality checks; native layer-0 input path (Cin=4 parity planes).
+1. Decide the stride-2 / resize copy strategy (options above), then measure it as a pipeline (host CPU per frame, context-switch cost if two xclbins).
+2. Residual Add: pitch rule for slot widths (multiples of 32 or ordering), drain-twice for the 43 tensors feeding both a slot and a 3x3 reader, emulator update, then BD/channel check with the extra C drain.
+3. rn > 1 test: a 1x1 producer with N=256 reading a padded map (plain A walk rebased to pixel O-1) feeding a 3x3 consumer with Cin=256 (K=2304): covers the rn=2 mask rows and a bigger tap walk.
+4. Regenerate the emulator and `alloc_table.json` with BLK = 512 and compare the pair against the emulator's golden tensors; slotted narrow producer into a 3x3 slot reader (`/m/model.2`); 48-channel layer.
+5. Table generator with taps + mask + modes + Add slots, then time the real 139-layer table (timing only) at m=128 with the tap walk (the 22.6 ms figure is GEMM-shaped; K=9*Cin GEMM proxy vs the pair
+   shows ~+16-20% for taps at m=64).
+6. Pipeline the epilogue loop; read `skills/aie-iron-design/references/` for NPU1 BD / dimension limits; native layer-0 input path (Cin=4 parity planes).

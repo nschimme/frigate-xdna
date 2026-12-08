@@ -27,8 +27,13 @@ yy, xx = np.meshgrid(np.arange(H), np.arange(H), indexing="ij"); data_pix = (O +
 def put_input(img):
     m = np.zeros((PIX, C), np.float32); m[data_pix] = img.reshape(-1, C)
     bA.write(tobf(m).tobytes(), 0); bA.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)
+import os
+ZERO_ONCE = bool(os.environ.get('ZERO_ONCE'))
+_ran = [False]
 def run():
-    bC.write(bytes(L * REG * 2), 0); bC.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)   # zero arena: guards / borders start at 0
+    if not (ZERO_ONCE and _ran[0]):
+        bC.write(bytes(L * REG * 2), 0); bC.sync(S.XCL_BO_SYNC_BO_TO_DEVICE)   # zero arena: guards / borders start at 0
+    _ran[0] = True
     r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait(); bC.sync(S.XCL_BO_SYNC_BO_FROM_DEVICE)
     return frombf(np.frombuffer(bC.read(L * REG * 2, 0), dtype=np.uint16)).reshape(L, PIX, C)
 def conv3(img, w, b):  # img (H, H, C) -> (H, H, C), zero padding, float64 accumulate
@@ -74,3 +79,11 @@ put_input(img0); t = []
 for _ in range(50):
     a = time.perf_counter(); r = k(3, bi, ins.nbytes, bA, bW, bC); r.wait(); t.append(time.perf_counter() - a)
 print(f"2 chained 3x3 layers {H}x{H}x{C}: sync p50 {np.percentile(t,50)*1e6:.0f} us = {np.percentile(t,50)*1e6/L:.0f} us/layer; insts {ins.nbytes} B")
+
+if ZERO_ONCE:
+    worst = 0.0; worst_nz = 0
+    for it in range(300):
+        im = (rng.standard_normal((H, H, C)) * 0.7).astype(np.float32); put_input(im)
+        r = check(im, run(), "steady")
+        worst = max(worst, max(a for a, _, _, _ in r)); worst_nz = max(worst_nz, max(nz for *_, nz in r))
+    print(f"STEADY STATE (arena zeroed once, never again): 300 frames with changing inputs: worst rel err {worst:.1e}, worst non-zero border/spill count {worst_nz}")

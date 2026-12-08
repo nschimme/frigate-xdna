@@ -77,7 +77,7 @@ class Tilings(NamedTuple):
     C: TensorAccessPattern
 
 
-def tile_matrices(M, K, N, m, k, n, n_aie_cols, b_col_maj, c_col_maj) -> Tilings:
+def tile_matrices(M, K, N, m, k, n, n_aie_cols, b_col_maj, c_col_maj, a_shims=None) -> Tilings:
     """Tile A, B and C for the runtime sequence.
 
     ``A[i]`` is the i-th row of A tiles, walked ``N // n // n_aie_cols`` times;
@@ -86,7 +86,8 @@ def tile_matrices(M, K, N, m, k, n, n_aie_cols, b_col_maj, c_col_maj) -> Tilings
     dispatch-time scalars.
     """
     n_aie_rows = 4
-    n_A_tiles_per_shim = max(1, n_aie_rows // n_aie_cols)
+    a_shims = a_shims or min(4, n_aie_cols)
+    n_A_tiles_per_shim = n_aie_rows // a_shims
 
     A_tiles = (
         TensorAccessPattern.full((M, K))
@@ -111,14 +112,14 @@ def tile_matrices(M, K, N, m, k, n, n_aie_cols, b_col_maj, c_col_maj) -> Tilings
     return Tilings(A_tiles, B_tiles, C_tiles)
 
 
-def step_transfers(tilings: Tilings, row, n_aie_cols: int) -> list:
+def step_transfers(tilings: Tilings, row, n_aie_cols: int, a_shims=None) -> list:
     """Return the shim transfers of row block ``row``.
 
     Each transfer is ``(tensor, col, tap)``: the shim column ``col`` fills
     ``"A"`` or ``"B"``, or drains ``"C"``, with the access pattern ``tap``.
     ``row`` may be a dispatch-time scalar.
     """
-    n_shim_mem_A = min(4, n_aie_cols)
+    n_shim_mem_A = a_shims or min(4, n_aie_cols)
     transfers = []
     for col in range(n_aie_cols):
         transfers.append(("C", col, tilings.C[row, col::n_aie_cols]))
@@ -159,6 +160,7 @@ def whole_array_chain(
     k: CompileTime[int],
     n: CompileTime[int],
     n_aie_cols: CompileTime[int],
+    a_shims: CompileTime[int] = 4,
     wait_ab: CompileTime[int] = 1,
     emulate_bf16_mmul_with_bfp16: CompileTime[bool] = False,
     use_chess: CompileTime[bool] = False,
@@ -183,8 +185,8 @@ def whole_array_chain(
     n_aie_rows = 4
     n_aie_cores = n_aie_rows * n_aie_cols
     fifo_depth = 2
-    n_shim_mem_A = min(n_aie_rows, n_aie_cols)
-    n_A_tiles_per_shim = max(1, n_aie_rows // n_aie_cols)
+    n_shim_mem_A = a_shims
+    n_A_tiles_per_shim = n_aie_rows // a_shims
     dtype_in = np_ndarray_type_get_dtype(A)
     dtype_out = np_ndarray_type_get_dtype(ACT)
     matmul_kernel = kernels.mm(
@@ -344,22 +346,23 @@ def whole_array_chain(
                     rtps[row][col][5] = HWp
                     rtps[row][col][6] = mask_on
                     barriers[row][col].set(1)
-            tA = tile_matrices(M, Ks[l], Ns[l], m, k, n, n_aie_cols, False, False)
-            tB = tile_matrices(M, Ks[l] + 32, Ns[l], m, k, n, n_aie_cols, False, False)
+            tA = tile_matrices(M, Ks[l], Ns[l], m, k, n, n_aie_cols, False, False, a_shims)
+            tB = tile_matrices(M, Ks[l] + 32, Ns[l], m, k, n, n_aie_cols, False, False, a_shims)
             tilings = Tilings(tA.A, tB.B, tA.C)
             n_blocks = M // m // n_aie_rows
             for row, tg in TaskGroup.pipelined(n_blocks, depth=3):
                 w_ab = bool(wait_ab == 1 or (wait_ab == 2 and row >= n_blocks - 4))
-                for tensor, col, tap in step_transfers(tilings, row, n_aie_cols):
+                for tensor, col, tap in step_transfers(tilings, row, n_aie_cols, a_shims):
                     if tensor == "C":
                         C_hs[col].drain(ACT, tap=_rebase(tap, ACT_elems, o_off[l] + Cin_t * (O_t - 1)), wait=True, group=tg)
                     elif tensor == "A":
-                        blk = row * n_shim_mem_A + col      # row block of m output rows
+                        blk = row * n_shim_mem_A + col      # row group of m * n_A_tiles_per_shim output rows
+                        rows_per = m * n_A_tiles_per_shim
                         src, src_n, base = (A, A_elems0, 0) if l == 0 else (ACT, ACT_elems, o_off[l - 1])
                         for dy in range(3):                 # one fill per dy slab: 3 * Cin contiguous elements per pixel
                             A_hs[col].fill(
                                 src,
-                                tap=_checked(src_n, base + Cin_t * (O_t - 2 + (dy - 1) * Wp_t + blk * m), (3 * Cin_t // k, m, k), (k, Cin_t, 1)),
+                                tap=_checked(src_n, base + Cin_t * (O_t - 2 + (dy - 1) * Wp_t + blk * rows_per), (3 * Cin_t // k, rows_per, k), (k, Cin_t, 1)),
                                 wait=w_ab, group=tg,
                             )
                     else:
@@ -377,6 +380,7 @@ def _make_argparser():
     p.add_argument("--ns", type=str, default="128,128")
     p.add_argument("--modes", type=str, default="")
     p.add_argument("--H", type=int, default=40)
+    p.add_argument("--a-shims", type=int, choices=[1, 2, 4], default=4)
     p.add_argument("--mask-on", type=int, default=1)
     p.add_argument("-m", type=int, default=32)
     p.add_argument("-k", type=int, default=32)
@@ -401,7 +405,7 @@ def _compile_kwargs(opts):
         A=mk((REG,), di),
         W=mk((sum((Ks[j] + 32) * Ns[j] for j in range(len(Ns))),), di),
         ACT=mk((len(Ns) * REG,), do),
-        M=opts.M, K=opts.K, ns=opts.ns, modes=opts.modes, H=opts.H, mask_on=opts.mask_on, m=opts.m, k=opts.k, n=opts.n,
+        M=opts.M, K=opts.K, ns=opts.ns, modes=opts.modes, H=opts.H, mask_on=opts.mask_on, a_shims=opts.a_shims, m=opts.m, k=opts.k, n=opts.n,
         n_aie_cols=opts.n_aie_cols, wait_ab=opts.wait_ab,
     )
 
