@@ -192,7 +192,7 @@ def whole_array_chain(
     A_l1_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
     B_l1_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
     C_l1_ty = np.ndarray[(m, n), np.dtype[dtype_out]]
-    rtp_ty = np.ndarray[(2 * L,), np.dtype[np.int32]]
+    rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
 
     # Shim -> memtile -> core fifos: A per row, B per column, C per [row][col].
     A_l3l2_fifos: list[ObjectFifo] = []
@@ -249,10 +249,12 @@ def whole_array_chain(
     ]
 
     def core_fn(in_a, in_b, out_c, zero, matmul, rtp, barrier):
-        for layer in range(L):
-            barrier.wait_for_value(1 + 2 * layer)
-            k_iters = rtp[2 * layer]
-            n_tiles = rtp[2 * layer + 1]
+        # A real loop over layers keeps program memory independent of L: the runtime sequence
+        # rewrites rtp[0:2] and re-arms the barrier before each layer.
+        for _ in range_(L):
+            barrier.wait_for_value(1)
+            k_iters = rtp[0]
+            n_tiles = rtp[1]
             barrier.release_with_value(1)
             for _ in range_(n_tiles):
                 elem_out = out_c.acquire(1)
@@ -289,29 +291,26 @@ def whole_array_chain(
     C_conses = [f.cons() for f in C_l2l3_fifos]
 
     def sequence(A, W, ACT, A_hs, B_hs, C_hs):
-        for row in range(n_aie_rows):
-            for col in range(n_aie_cols):
-                for l in range(L):
-                    rtps[row][col][2 * l] = Ks[l] // k
-                    rtps[row][col][2 * l + 1] = (M // m) * (Ns[l] // n) // n_aie_cores
-                barriers[row][col].set(1)
         for l in range(L):
-            if l > 0:
-                for row in range(n_aie_rows):
-                    for col in range(n_aie_cols):
-                        barriers[row][col].set(1 + 2 * l)
+            for row in range(n_aie_rows):
+                for col in range(n_aie_cols):
+                    rtps[row][col][0] = Ks[l] // k
+                    rtps[row][col][1] = (M // m) * (Ns[l] // n) // n_aie_cores
+                    barriers[row][col].set(1)
             tilings = tile_matrices(M, Ks[l], Ns[l], m, k, n, n_aie_cols, False, False)
-            for row, tg in TaskGroup.pipelined(M // m // n_aie_rows, depth=4):
+            n_blocks = M // m // n_aie_rows
+            for row, tg in TaskGroup.pipelined(n_blocks, depth=4):
+                w_ab = bool(wait_ab == 1 or (wait_ab == 2 and row >= n_blocks - 4))
                 for tensor, col, tap in step_transfers(tilings, row, n_aie_cols):
                     if tensor == "C":
                         C_hs[col].drain(ACT, tap=_rebase(tap, ACT_elems, o_off[l]), wait=True, group=tg)
                     elif tensor == "A":
                         if l == 0:
-                            A_hs[col].fill(A, tap=tap, wait=bool(wait_ab), group=tg)
+                            A_hs[col].fill(A, tap=tap, wait=w_ab, group=tg)
                         else:
-                            A_hs[col].fill(ACT, tap=_rebase(tap, ACT_elems, o_off[l - 1]), wait=bool(wait_ab), group=tg)
+                            A_hs[col].fill(ACT, tap=_rebase(tap, ACT_elems, o_off[l - 1]), wait=w_ab, group=tg)
                     else:
-                        B_hs[col].fill(W, tap=_rebase(tap, W_elems, w_off[l]), wait=bool(wait_ab), group=tg)
+                        B_hs[col].fill(W, tap=_rebase(tap, W_elems, w_off[l]), wait=w_ab, group=tg)
 
     rt = Runtime(sequence, [A, W, ACT, A_prods, B_prods, C_conses])
     return Program(dev, rt, workers=flat_workers).resolve_program()
@@ -327,7 +326,7 @@ def _make_argparser():
     p.add_argument("-k", type=int, default=32)
     p.add_argument("-n", type=int, default=32)
     p.add_argument("--n-aie-cols", type=int, choices=[1, 2, 4], default=4)
-    p.add_argument("--wait-ab", type=int, choices=[0, 1], default=1)
+    p.add_argument("--wait-ab", type=int, choices=[0, 1, 2], default=1)
     p.add_argument("--dtype", type=str, choices=["bf16"], default="bf16")
     p.add_argument("--dtype_out", type=str, choices=["bf16", "f32"], default="bf16")
     return p

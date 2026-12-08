@@ -265,10 +265,49 @@ Findings:
   RTP/barrier handshake plus a pipeline fill and drain. Deeper fusion (several layers resident per
   column pass, like `ml/bottleneck`/`resnet` depth-first designs) is what would cut it, not more chaining.
 
-### Where this leaves the gate
-- 30 fps at < 5% of a core is not reachable with GEMM-per-layer chaining as built. ~15-25 fps with a few %
+### Where this leaves the gate (SUPERSEDED by the measurements below; kept for the record)
+- 30 fps at < 5% of a core was judged not reachable from one synthetic shape with m=k=n=32 and all fills awaited. ~15-25 fps with a few %
   of a core for dispatch is plausible; whether that is enough for Frigate (typically 5-10 fps per camera, shared
   across cameras) is the user's call: the stated goal is freeing CPU/GPU for heavier models, not latency.
 - Biggest remaining risks, in order: 3x3 convolution through padded DMA taps (81 layers), the fp32
   accumulate + SiLU epilogue, per-layer overhead (fusion), and per-frame host work (NCHW f32 -> HWC bf16,
   DFL decode, NMS).
+
+## 140 layers in ONE dispatch; tile shape, barrier scheme, CPU attribution
+Changes to `whole_array_chainN.py` after the tests above:
+- **Constant barrier value**: the runtime sequence rewrites `rtp[0:2]` and re-arms barrier value 1 before each
+  layer; the core loops with `range_(L)`. The earlier scheme (`1 + 2*layer`) hit the 63 lock-value cap
+  (L=140 failed to compile) and a Python-unrolled layer loop overflowed core program memory at L=64
+  (`.text` overflow); the runtime loop makes core code size independent of L.
+- **m=64 tiles** (m,k,n = 64,32,32): halves row blocks and the instruction stream (60 KB vs 115 KB at L=4);
+  per layer (all fills awaited, warning-free) 557 -> 295 us at M=1792. Awaiting only the last 4 groups
+  (`--wait-ab 2`) is faster (243 us) but still triggers the 12 aiecc BD-reuse warnings, so it is not used.
+
+Verified on hardware (M=1792, K=N=128, bf16 -> bf16, warning-free, every layer checked against a reference fed with the
+device's previous layer, fixed-input readback bitwise identical, 40 changing-input runs):
+
+| L | instruction stream | sync p50 | per layer | process CPU / dispatch | % of wall |
+|---|---|---|---|---|---|
+| 8 | 119 KB | 2.25 ms | 281 us | 121 us | 5.4% |
+| 16 | 239 KB | 4.30 ms | 269 us | 125 us | 2.9% |
+| 32 | 478 KB | 8.38 ms | 262 us | 181 us | 2.2% |
+| 64 | 955 KB | 16.5 ms | 258 us | 184 us | 1.1% |
+| **140** | **2.09 MB** | **35.4 ms** | **253 us** | **194 us** | **0.5%** |
+
+- **A whole 140-layer network is one dispatch with three buffers and ~0.2 ms of host CPU** (submit ~120 us,
+  wait ~75 us). The earlier "15-20 us CPU per layer / 2-3 ms per frame" extrapolation was wrong: host CPU is
+  almost flat in L, so per-frame submitter CPU is ~0.2 ms (~0.6% of a core at 30 fps, if the end-to-end
+  frame path adds little; that is still unmeasured).
+- Build time grows with L (L=140: 41 s); the xclbin is rebuilt per layer table, instruction stream is 15 KB/layer.
+
+Per-layer cost scaling (chained, m=64, wait_ab=1): K=N=128 layers: M=256 -> 59 us, 512 -> 85, 1024 -> 151,
+1792 -> 258 (about 26 us + 0.13 us per row). Layers with 9x larger K*N (alternating 128 <-> 1152, M=1792) cost
+354 us (1.37x) at 1.49 TOPS effective; K=N=256 costs 220 us. So per-layer time is dominated by rows (M), not by
+K or N: small 1x1 layers sit on a per-row floor, large layers are efficient.
+
+### Frame estimate (`tools/xdna1/frame_est2.py`; provisional)
+`t_layer = 26 us + 0.13 us x M_pad(256) x f(K*N)` with f = 1 + 0.045 x (K*N/16384 - 1), over all 139 convs of
+the target model: **~29 ms/frame (~34 fps) of chained NPU time**, M_pad=1792 layers 14.0 ms, 6400 4.4 ms, 25600
+3.4 ms, 512 5.2 ms, 256 2.1 ms. Caveats: f(K*N) is extrapolated from one data point; excludes SiLU epilogue,
+3x3 tap overhead, non-conv ops (Add, Concat, Resize, pools) and fp32 accumulation; 3x3 layers are 81 of the 139.
+The assumed gate (>= 30 inf/s, < 5% of a core) is therefore plausible again, not established.

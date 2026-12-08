@@ -48,8 +48,10 @@ for i in range(40):
 print(f"changing inputs: 40 runs, worst per-layer rel err {worst:.1e}")
 setA(A0)
 for _ in range(10): run()
-t, c = [], []
+t, c, cs = [], [], []
 for _ in range(200):
-    c0 = time.process_time(); a = time.perf_counter(); run(); t.append(time.perf_counter()-a); c.append(time.process_time()-c0)
+    c0 = time.process_time(); a = time.perf_counter()
+    r = k(3, bi, ins.nbytes, bA, bW, bC); c1 = time.process_time(); r.wait()
+    t.append(time.perf_counter()-a); c.append(time.process_time()-c0); cs.append(c1-c0)
 t = np.array(t)*1e6; fl = sum(2*M*Ks[l]*Ns[l] for l in range(L))
-print(f"L={L}: sync p50 {np.percentile(t,50):8.1f} us (p95 {np.percentile(t,95):8.1f})  = {np.percentile(t,50)/L:7.1f} us/layer; process CPU {np.median(c)*1e6:6.1f} us/dispatch ({np.median(c)*1e6/L:5.1f} us/layer); {fl/np.percentile(t,50)*1e-6:.3f} TOPS")
+print(f"L={L}: sync p50 {np.percentile(t,50):8.1f} us (p95 {np.percentile(t,95):8.1f})  = {np.percentile(t,50)/L:7.1f} us/layer; process CPU {np.median(c)*1e6:6.1f} us/dispatch (submit {np.median(cs)*1e6:5.1f}, wait {(np.median(c)-np.median(cs))*1e6:5.1f}; {100*np.median(c)/np.median(t)*1e6:4.1f}% of wall) ({np.median(c)*1e6/L:5.1f} us/layer); {fl/np.percentile(t,50)*1e-6:.3f} TOPS")
