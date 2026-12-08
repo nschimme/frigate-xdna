@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan  # noqa: E402
 
 _here = os.path.dirname(os.path.abspath(__file__))
-MAX_POOL_CHANNELS = 2048  # stack buffers in hostpass.c (hp_maxpool)
+MAX_POOL_CHANNELS = 2048  # stack fast-path limit in hostpass.c
 
 
 class Map(ctypes.Structure):
@@ -45,6 +45,7 @@ def _lib(path=None):
                 src,
                 "-o",
                 so,
+                "-lm",
             ]
         )
     lib = ctypes.CDLL(so)
@@ -53,10 +54,14 @@ def _lib(path=None):
         "hp_planes_img",
         "hp_planes_img_chw",
         "hp_maxpool",
+        "hp_avgpool",
         "hp_resize",
+        "hp_copy",
         "hp_unpack",
     ):
         getattr(lib, fn).restype = None
+    lib.hp_planes_img_chw_checked.restype = ctypes.c_int
+    lib.hp_decode_dfl_heads.restype = ctypes.c_int
     return lib
 
 
@@ -65,17 +70,29 @@ class HostPasses:
         self.P, self.a, self.L = P, arena_u16, _lib()
         self.ap = arena_u16.ctypes.data_as(ctypes.c_void_p)
         self._tmp = None
-        self.cache = {}
+        self._tmp_ptr = None
+        self._maps = {}
+        self._cmaps = {}
+        self._lmaps = {}
+        self._dfl = None
+        self._precompute()
 
     def _map(self, tensor):
-        s = self.P.slots[tensor]
-        r = self.P.regions[s.region]
-        g = plan.geo(s.level, "shr")
-        return Map(r["base"], r["pitch"], s.c0, g["O"], s.level, g["Wp"], len(s.li))
+        m = self._maps.get(tensor)
+        if m is None:
+            s = self.P.slots[tensor]
+            r = self.P.regions[s.region]
+            g = plan.geo(s.level, "shr")
+            m = Map(
+                r["base"], r["pitch"], s.c0, g["O"], s.level, g["Wp"], len(s.li)
+            )
+            self._maps[tensor] = m
+        return m
 
     def _cmap(self, dst, src):
         key = (dst, src)
-        if key not in self.cache:
+        entry = self._cmaps.get(key)
+        if entry is None:
             first = {}
             for i, ch in enumerate(self.P.slots[src].li):
                 if ch >= 0 and ch not in first:
@@ -84,8 +101,118 @@ class HostPasses:
                 [first.get(ch, -1) if ch >= 0 else -1 for ch in self.P.slots[dst].li],
                 np.int32,
             )
-            self.cache[key] = arr
-        return self.cache[key]
+            entry = (arr, arr.ctypes.data_as(ctypes.c_void_p))
+            self._cmaps[key] = entry
+        return entry
+
+    def _lmap(self, tensor):
+        entry = self._lmaps.get(tensor)
+        if entry is None:
+            s = self.P.slots[tensor]
+            first = {}
+            for i, ch in enumerate(s.li):
+                if ch >= 0 and ch not in first:
+                    first[ch] = i
+            arr = np.array([first.get(c, -1) for c in range(s.C)], np.int32)
+            entry = (arr, arr.ctypes.data_as(ctypes.c_void_p))
+            self._lmaps[tensor] = entry
+        return entry
+
+    def _ensure_tmp(self, need):
+        if self._tmp is None or self._tmp.size < need:
+            self._tmp = np.zeros(need, np.float32)
+            self._tmp_ptr = self._tmp.ctypes.data_as(ctypes.c_void_p)
+
+    def _precompute(self):
+        max_tmp = 0
+        for st in self.P.steps:
+            if st[0] != "host":
+                continue
+            hp = st[1]
+            if hp.kind == "planes_img":
+                continue
+            sm = self._map(hp.src)
+            if hp.kind.startswith("planes"):
+                continue
+            self._map(hp.dst)
+            self._cmap(hp.dst, hp.src)
+            if hp.kind == "maxpool":
+                max_tmp = max(max_tmp, sm.lvl * sm.lvl * sm.w)
+        if max_tmp:
+            self._ensure_tmp(max_tmp)
+        for t in getattr(self.P, "heads", ()):
+            if t in self.P.slots:
+                self._map(t)
+                self._lmap(t)
+
+    def prepare_dfl_head(self, dfl_head):
+        scales = dfl_head["scales"]
+        n_scales = len(scales)
+        reg_max = int(dfl_head["reg_max"])
+        num_classes = int(dfl_head["class_count"])
+        box_maps = (Map * n_scales)(*[self._map(sc["box"]) for sc in scales])
+        cls_maps = (Map * n_scales)(*[self._map(sc["cls"]) for sc in scales])
+        box_lmaps = np.concatenate([self._lmap(sc["box"])[0] for sc in scales])
+        cls_lmaps = np.concatenate([self._lmap(sc["cls"])[0] for sc in scales])
+        strides = np.array([float(sc["stride"]) for sc in scales], np.float32)
+        self._dfl = {
+            "box_maps": box_maps,
+            "cls_maps": cls_maps,
+            "box_lmaps": box_lmaps,
+            "cls_lmaps": cls_lmaps,
+            "strides": strides,
+            "n_scales": n_scales,
+            "reg_max": reg_max,
+            "num_classes": num_classes,
+            "img_w": float(dfl_head["img_w"]),
+            "img_h": float(dfl_head["img_h"]),
+        }
+
+    def decode_dfl_heads(self, score_thr=0.25, nms_iou=0.45, max_det=20):
+        d = self._dfl
+        if d is None:
+            raise RuntimeError("DFL head not prepared")
+        out = np.zeros((max_det, 6), np.float32)
+        rc = self.L.hp_decode_dfl_heads(
+            self.ap,
+            d["box_maps"],
+            d["cls_maps"],
+            d["box_lmaps"].ctypes.data_as(ctypes.c_void_p),
+            d["cls_lmaps"].ctypes.data_as(ctypes.c_void_p),
+            d["strides"].ctypes.data_as(ctypes.c_void_p),
+            d["n_scales"],
+            d["reg_max"],
+            d["num_classes"],
+            ctypes.c_float(d["img_w"]),
+            ctypes.c_float(d["img_h"]),
+            ctypes.c_float(score_thr),
+            ctypes.c_float(nms_iou),
+            int(max_det),
+            out.ctypes.data_as(ctypes.c_void_p),
+        )
+        if rc != 0:
+            raise ValueError("raw output contains NaN/Inf")
+        return out
+
+    def run_planes_img_chw_checked(self, hp, img_chw):
+        info = hp.info
+        if (
+            img_chw.dtype != np.float32
+            or not img_chw.flags["C_CONTIGUOUS"]
+            or img_chw.shape != (3, info["level"], info["level"])
+        ):
+            raise ValueError(f"unexpected image tensor shape {img_chw.shape}")
+        rc = self.L.hp_planes_img_chw_checked(
+            self.ap,
+            img_chw.ctypes.data_as(ctypes.c_void_p),
+            info["level"],
+            info["E"],
+            info["O"],
+            info["level"] + 2,
+            info["pitch"],
+        )
+        if rc != 0:
+            raise ValueError("tensor contains NaN/Inf")
 
     def run(self, hp, img_hwc=None, img_chw=None):
         """Run one host pass.
@@ -135,36 +262,30 @@ class HostPasses:
             )
             return
         s, d = self._map(hp.src), self._map(hp.dst)
-        if s.w > MAX_POOL_CHANNELS or d.w > MAX_POOL_CHANNELS:
-            raise ValueError(
-                f"host pass {hp.kind}: {max(s.w, d.w)} stored channels exceed "
-                f"the native buffer limit {MAX_POOL_CHANNELS}"
-            )
-        cm = self._cmap(hp.dst, hp.src)
-        cp = cm.ctypes.data_as(ctypes.c_void_p)
-        if hp.kind == "maxpool":
-            need = s.lvl * s.lvl * s.w
-            if self._tmp is None or self._tmp.size < need:
-                self._tmp = np.zeros(need, np.float32)
-            self.L.hp_maxpool(
-                self.ap, s, d, cp, self._tmp.ctypes.data_as(ctypes.c_void_p)
-            )
+        _, cp = self._cmap(hp.dst, hp.src)
+        if hp.kind == "copy":
+            self.L.hp_copy(self.ap, s, d, cp)
+        elif hp.kind == "avgpool":
+            self.L.hp_avgpool(self.ap, s, d, cp)
+        elif hp.kind == "maxpool":
+            k = int(hp.info.get("k", 5))
+            st = int(hp.info.get("stride", 1))
+            pd = int(hp.info.get("pad", 2))
+            self._ensure_tmp(s.lvl * d.lvl * s.w)
+            self.L.hp_maxpool(self.ap, s, d, cp, self._tmp_ptr, k, st, pd)
         else:
-            self.L.hp_resize(self.ap, s, d, cp)
+            sc = int(hp.info.get("scale", 2))
+            self.L.hp_resize(self.ap, s, d, cp, sc)
 
     def unpack(self, tensor):
         """Return the head tensor as NCHW float32 (1, C, H, H)."""
         s = self.P.slots[tensor]
-        first = {}
-        for i, ch in enumerate(s.li):
-            if ch >= 0 and ch not in first:
-                first[ch] = i
-        lm = np.array([first.get(c, -1) for c in range(s.C)], np.int32)
+        _, lm_ptr = self._lmap(tensor)
         out = np.empty((1, s.C, s.level, s.level), np.float32)
         self.L.hp_unpack(
             self.ap,
             self._map(tensor),
-            lm.ctypes.data_as(ctypes.c_void_p),
+            lm_ptr,
             s.C,
             out.ctypes.data_as(ctypes.c_void_p),
         )

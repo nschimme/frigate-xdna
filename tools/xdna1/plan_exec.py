@@ -83,8 +83,9 @@ class Exec:
     # -- host passes -------------------------------------------------------------------
     def planes(self, hp):
         info = hp.info
-        H = info["level"]
+        H = info["level"]  # even plane size (may be src_level + 1 if src is odd)
         st = self.get(hp.src, stored=True)
+        src_h = st.shape[0]
         if hp.kind == "planes_avg":
             a = (
                 st[:-1, :-1] + st[1:, :-1] + st[:-1, 1:] + st[1:, 1:]
@@ -95,7 +96,7 @@ class Exec:
         Wp_in = H + 2
         w = st.shape[2]
         pad = np.zeros((H + 2, Wp_in, w), np.float32)
-        pad[1:-1, 1:-1] = st
+        pad[1 : 1 + src_h, 1 : 1 + src_h] = st
         E = np.zeros((info["pix"], w), np.float32)
         Op = np.zeros((info["pix"], w), np.float32)
         for k in range(H // 2):
@@ -124,21 +125,31 @@ class Exec:
 
     def host_map(self, hp):
         src = self.get(hp.src)
-        if hp.kind == "maxpool":
-            p = np.full(
-                (src.shape[0] + 4, src.shape[1] + 4, src.shape[2]),
-                -np.inf,
-                np.float32,
-            )
-            p[2:-2, 2:-2] = src
-            out = np.full_like(src, -np.inf)
-            for u in range(5):
-                for v in range(5):
+        if hp.kind == "copy":
+            out = src
+        elif hp.kind == "avgpool":
+            a = (
+                src[:-1, :-1] + src[1:, :-1] + src[:-1, 1:] + src[1:, 1:]
+            ) * np.float32(0.25)
+            out = self.rnd(a)
+        elif hp.kind == "maxpool":
+            k = int(hp.info.get("k", 5))
+            st = int(hp.info.get("stride", 1))
+            pd = int(hp.info.get("pad", 2))
+            hs, ws, ch = src.shape
+            ho = (hs + 2 * pd - k) // st + 1
+            wo = (ws + 2 * pd - k) // st + 1
+            p = np.full((hs + 2 * pd, ws + 2 * pd, ch), -np.inf, np.float32)
+            p[pd : pd + hs, pd : pd + ws] = src
+            out = np.full((ho, wo, ch), -np.inf, np.float32)
+            for u in range(k):
+                for v in range(k):
                     out = np.maximum(
-                        out, p[u : u + src.shape[0], v : v + src.shape[1]]
+                        out, p[u : u + st * ho : st, v : v + st * wo : st]
                     )
         else:
-            out = np.repeat(np.repeat(src, 2, axis=0), 2, axis=1)
+            sc = int(hp.info.get("scale", 2))
+            out = np.repeat(np.repeat(src, sc, axis=0), sc, axis=1)
         self.put(hp.dst, out)
 
     # -- one NPU layer -----------------------------------------------------------------
@@ -210,15 +221,17 @@ class Exec:
     def layer0(self, img_hwc):
         d = self.P.layer0
         w, b = d["w"], d["b"]
+        h = img_hwc.shape[0]
+        ho = h // 2
         x = self.rnd(img_hwc)
-        pad = np.zeros((322, 322, 3))
+        pad = np.zeros((h + 2, h + 2, 3))
         pad[1:-1, 1:-1] = x
-        out = np.zeros((160, 160, w.shape[0]))
+        out = np.zeros((ho, ho, w.shape[0]))
         wb = (w if self.fp32 else plan.bf16(w)).astype(np.float64)
         for dy in range(3):
             for dx in range(3):
-                patch = pad[dy : dy + 320 : 2, dx : dx + 320 : 2].reshape(-1, 3)
-                out += (patch @ wb[:, :, dy, dx].T).reshape(160, 160, -1)
+                patch = pad[dy : dy + h : 2, dx : dx + h : 2].reshape(-1, 3)
+                out += (patch @ wb[:, :, dy, dx].T).reshape(ho, ho, -1)
         out = out + (b if self.fp32 else plan.bf16(b)).astype(np.float64)
         out = self.silu(out.astype(np.float32))
         self.put(d["out"], self.rnd(out))

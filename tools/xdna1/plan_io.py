@@ -57,6 +57,7 @@ def runtime_plan(P, heads):
     }
     return {
         "m": P.m,
+        "input_size": int(getattr(P, "input_size", 320)),
         "segments": [list(s) for s in P.segments],
         "steps": steps,
         "slots": slots,
@@ -105,6 +106,7 @@ def load_runtime_plan(d):
     }
     P = SimpleNamespace(
         m=int(d["m"]),
+        input_size=int(d.get("input_size", 320)),
         segments=segs,
         steps=steps,
         slots=slots,
@@ -123,7 +125,7 @@ def load_runtime_plan(d):
         r = regions[s.region]
         if s.c0 < 0 or s.c0 + len(s.li) > r["pitch"]:
             raise ValueError("slot exceeds its region pitch")
-    if P.act_elems <= 0 or P.act_elems > 1 << 28:
+    if P.act_elems <= 0 or P.act_elems > 1 << 29:
         raise ValueError("implausible arena size")
     return P
 

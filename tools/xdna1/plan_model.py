@@ -3,11 +3,11 @@ host passes and NPU segments, plus the static checks.
 
 Everything is on the shared-border layout ('shr'). A tensor is stored in a *slot*: a
 channel range [c0, c0 + width) of a region with pixel pitch P; width is its logical
-channels rounded up to 32 (pad channels are exact zeros). Concat and Add children are
-slots of their parent's region (concat: [a | b | ...], Add: [x | y] with duplicated
-weight rows for the consumers, since conv(x + y) = conv(x) + conv(y)); Slice/Split
-outputs are channel views of their source. `li` maps every stored channel to its
-logical channel (-1 = pad).
+channels rounded up to 32 (pad channels are exact zeros). Concat, Add and Sum children
+are slots of their parent's region (concat: [a | b | ...], Add/Sum: [x | y | ...] with
+duplicated weight rows for the consumers, since conv(x + y) = conv(x) + conv(y));
+Slice/Split outputs are channel views of their source. `li` maps every stored channel
+to its logical channel (-1 = pad).
 """
 
 import os
@@ -53,7 +53,7 @@ class Layer:
 
 @dataclass
 class HostPass:
-    kind: str  # 'input', 'planes', 'planes_avg', 'resize', 'maxpool'
+    kind: str  # planes_img, planes, planes_avg, avgpool, maxpool, resize, copy
     src: str
     dst: str
     info: dict = field(default_factory=dict)
@@ -79,12 +79,71 @@ def _graph(model):
                 if a in sig and sig[a].output[0] in n.input:
                     silu[a] = n.output[0]
     skip = set()
-    for n in g.node:
+    for idx, n in enumerate(g.node):
         if n.op_type == "Sigmoid" and n.input[0] in silu:
-            skip.add(n.name)
+            skip.add(idx)
         if n.op_type == "Mul" and any(a in silu for a in n.input):
-            skip.add(n.name)
+            skip.add(idx)
     return g, init, shapes, silu, skip
+
+
+def _is_dfl_conv(n, init):
+    return (
+        n.op_type == "Conv"
+        and len(n.input) >= 2
+        and n.input[1] in init
+        and init[n.input[1]].shape[:2] == (1, 16)
+    )
+
+
+def _split_head(g, init):
+    """Find the detect-head subgraph backward from the graph output.
+
+    Non-Conv decode ops and the DFL expectation Conv belong to the head; every
+    Conv immediately upstream of them is a head boundary tensor computed on the NPU.
+    Returns (head_node_idxs, head_boundary_tensors_set, reachable_node_idxs).
+    """
+    if not g.output:
+        return set(), set(), set()
+    prod = {o: idx for idx, n in enumerate(g.node) for o in n.output}
+    head_nodes = set()
+    boundary = set()
+    seen_head = set()
+    stack = [g.output[0].name]
+    while stack:
+        t = stack.pop()
+        if t in seen_head:
+            continue
+        seen_head.add(t)
+        idx = prod.get(t)
+        if idx is None:
+            continue
+        n = g.node[idx]
+        if n.op_type == "Conv" and not _is_dfl_conv(n, init):
+            boundary.add(t)
+            continue
+        head_nodes.add(idx)
+        for inp in n.input:
+            if inp:
+                stack.append(inp)
+
+    # All nodes reachable from the graph output (filters dead/auxiliary branches).
+    reachable = set()
+    seen_all = set()
+    stack = [g.output[0].name]
+    while stack:
+        t = stack.pop()
+        if t in seen_all:
+            continue
+        seen_all.add(t)
+        idx = prod.get(t)
+        if idx is None:
+            continue
+        reachable.add(idx)
+        for inp in g.node[idx].input:
+            if inp:
+                stack.append(inp)
+    return head_nodes, boundary, reachable
 
 
 def _dense(w, groups):
@@ -103,8 +162,8 @@ def _dense(w, groups):
 def stored_weights(w_dense, li):
     """(Cout, Cin_log, kh, kw) -> (Cout, len(li), kh, kw).
 
-    Each stored channel takes the weights of its logical channel (duplicated for Add
-    sums); pad channels get zeros.
+    Each stored channel takes the weights of its logical channel (duplicated for
+    Add/Sum); pad channels get zeros.
     """
     out = np.zeros((w_dense.shape[0], len(li)) + w_dense.shape[2:], w_dense.dtype)
     for i, ch in enumerate(li):
@@ -120,6 +179,7 @@ class PlanError(ValueError):
 NPU_OPS = {
     "Conv",
     "Add",
+    "Sum",
     "Concat",
     "Slice",
     "Split",
@@ -138,27 +198,38 @@ def _attr(n, name, default=None):
     return default
 
 
-def validate(model, nodes, init):
+def validate(model, nodes, init, shapes):
     """Strict check of everything the planner assumes.
 
     `nodes` are the nodes it will plan (SiLU pairs folded, detect head excluded);
-    raises PlanError naming the first problem.
+    raises PlanError naming the first problem. Returns (input_name, input_size).
     """
     g = model.graph
     ins = [i for i in g.input if i.name not in init]
+    if len(ins) != 1 or ins[0].type.tensor_type.elem_type != 1:
+        raise PlanError("input must be a single float32 NCHW tensor")
+    dims = [d.dim_value for d in ins[0].type.tensor_type.shape.dim]
     if (
-        len(ins) != 1
-        or [d.dim_value for d in ins[0].type.tensor_type.shape.dim] != [1, 3, 320, 320]
-        or ins[0].type.tensor_type.elem_type != 1
+        len(dims) != 4
+        or dims[0] != 1
+        or dims[1] != 3
+        or dims[2] != dims[3]
+        or dims[2] < 64
+        or dims[2] > 1024
+        or dims[2] % 32 != 0
     ):
-        raise PlanError("input must be a single float32 tensor of shape [1,3,320,320]")
-    if ins[0].name != "images":
-        raise PlanError(f"input must be named 'images' (found {ins[0].name!r})")
+        raise PlanError(
+            f"input shape {dims} is not supported "
+            "(need [1, 3, H, H] with H in 64..1024 and divisible by 32)"
+        )
+    inp_name = ins[0].name
+    if len(g.output) != 1:
+        raise PlanError(f"expected 1 graph output, found {len(g.output)}")
     produced = {o for n in g.node for o in n.output}
     for n in nodes:
         t, name = n.op_type, n.name or n.output[0]
-        if t == "Conv" and n.input[1] in init and init[n.input[1]].shape[:2] == (1, 16):
-            continue  # DFL expectation conv: part of CPU head (build() skips it too)
+        if _is_dfl_conv(n, init):
+            continue
         if t not in NPU_OPS:
             raise PlanError(
                 f"operator {t} (node {name}) is not supported on the NPU path; "
@@ -166,7 +237,8 @@ def validate(model, nodes, init):
                 "before the detect head"
             )
         if any(
-            i and i not in produced and i not in init and i != "images" for i in n.input
+            i and i not in produced and i not in init and i != inp_name
+            for i in n.input
         ):
             raise PlanError(
                 f"node {name} has an input that is neither an initializer "
@@ -200,7 +272,7 @@ def validate(model, nodes, init):
                     "(1, or 2 with a 3x3 kernel)"
                 )
             groups = _attr(n, "group", 1)
-            if w.shape[0] % groups or w.shape[1] * groups > 4096:
+            if w.shape[0] % groups or w.shape[1] * groups > 8192:
                 raise PlanError(
                     f"Conv {name}: group {groups} does not fit the weights"
                 )
@@ -212,30 +284,23 @@ def validate(model, nodes, init):
                 or _attr(n, "ceil_mode", 0)
             ):
                 raise PlanError(
-                    f"AveragePool {name}: only 2x2, stride 1, no padding "
-                    "(followed by a stride-2 3x3 Conv) is supported"
+                    f"AveragePool {name}: only 2x2, stride 1, no padding is supported"
                 )
         elif t == "MaxPool":
-            if (
-                list(_attr(n, "kernel_shape", [])) != [5, 5]
-                or list(_attr(n, "strides", [1, 1])) != [1, 1]
-                or list(_attr(n, "pads", [0, 0, 0, 0])) != [2, 2, 2, 2]
-                or _attr(n, "ceil_mode", 0)
-            ):
+            ks = list(_attr(n, "kernel_shape", []))
+            st = list(_attr(n, "strides", [1, 1]))
+            pd = list(_attr(n, "pads", [0, 0, 0, 0]))
+            ok_5 = ks == [5, 5] and st == [1, 1] and pd == [2, 2, 2, 2]
+            ok_3 = ks == [3, 3] and st == [2, 2] and pd == [1, 1, 1, 1]
+            if not (ok_5 or ok_3) or _attr(n, "ceil_mode", 0):
                 raise PlanError(
-                    f"MaxPool {name}: only 5x5, stride 1, padding 2 is supported"
-                )
-        elif t == "Resize":
-            scales = init.get(n.input[2]) if len(n.input) > 2 else None
-            if (
-                _attr(n, "mode", b"nearest") not in (b"nearest", "nearest")
-                or scales is None
-                or [float(v) for v in scales] != [1.0, 1.0, 2.0, 2.0]
-            ):
-                raise PlanError(
-                    f"Resize {name}: only nearest-neighbour x2 with constant scales "
+                    f"MaxPool {name}: only 5x5 stride 1 pad 2 or 3x3 stride 2 pad 1 "
                     "is supported"
                 )
+        elif t == "Resize":
+            if _attr(n, "mode", b"nearest") not in (b"nearest", "nearest"):
+                raise PlanError(f"Resize {name}: only nearest-neighbour is supported")
+            _resize_scale(n, init, shapes, name)
         elif t == "Concat" and _attr(n, "axis", 1) != 1:
             raise PlanError(f"Concat {name}: only the channel axis is supported")
         elif t in ("Slice", "Split") and (
@@ -248,21 +313,77 @@ def validate(model, nodes, init):
             )
         ):
             raise PlanError(f"{t} {name}: only the channel axis is supported")
+    return inp_name, dims[2]
+
+
+def _resize_scale(n, init, shapes, name):
+    """Extract integer spatial scale factor (2, 4, or 8) for nearest Resize."""
+    scales = init.get(n.input[2]) if len(n.input) > 2 and n.input[2] else None
+    if scales is not None:
+        sv = [float(v) for v in scales]
+        if (
+            len(sv) == 4
+            and sv[0] == 1.0
+            and sv[1] == 1.0
+            and sv[2] == sv[3]
+            and sv[2] in (2.0, 4.0, 8.0)
+        ):
+            return int(sv[2])
+    sizes = init.get(n.input[3]) if len(n.input) > 3 and n.input[3] else None
+    in_shp = shapes.get(n.input[0])
+    if sizes is not None and in_shp and len(sizes) == 4 and len(in_shp) == 4:
+        sz = [int(v) for v in sizes]
+        if (
+            sz[0] == in_shp[0]
+            and sz[1] == in_shp[1]
+            and sz[2] == sz[3]
+            and sz[2] % in_shp[2] == 0
+            and sz[2] // in_shp[2] in (2, 4, 8)
+        ):
+            return sz[2] // in_shp[2]
+    raise PlanError(
+        f"Resize {name}: only nearest-neighbour x2/x4/x8 with constant scales "
+        "or sizes is supported"
+    )
+
+
+def _has_dup_channels(slot):
+    seen = set()
+    for ch in slot.li:
+        if ch >= 0:
+            if ch in seen:
+                return True
+            seen.add(ch)
+    return False
 
 
 def build(model, m=128):
     g, init, shapes, silu, skip = _graph(model)
-    P = ModelPlan()
+    head_nodes, head_boundary, reachable = _split_head(g, init)
     nodes = [
         n
-        for n in g.node
-        if n.name not in skip
-        and "/model.29/" not in n.name
-        or (n.op_type == "Conv" and "/model.29/" in n.name)
+        for idx, n in enumerate(g.node)
+        if idx in reachable and idx not in skip and idx not in head_nodes
     ]
-    validate(model, nodes, init)
+    inp_name, inp_size = validate(model, nodes, init, shapes)
+    P = ModelPlan()
+    P.input_name = inp_name
+    P.input_size = inp_size
+    P.output_name = g.output[0].name
+
+    # Count consumers of each tensor within the planned subgraph to decide if an
+    # AveragePool can stay fused into a single stride-2 Conv's planes_avg pass.
+    consumers = {}
+    for n in nodes:
+        for inp in n.input:
+            if inp:
+                consumers.setdefault(inp, []).append(n)
+
     # ---- 1. stored channel maps (li) in graph order ----------------------------------
     slots = {}  # tensor -> Slot
+    slice_meta = {}  # slice_out -> (src_tensor, s_, e_)
+    eff_inputs = {}  # Concat/Add/Sum output -> list of effective input tensor names
+    fused_avg = set()  # AveragePool outputs fused into planes_avg
 
     def level_of(t):
         s = shapes.get(t)
@@ -271,31 +392,86 @@ def build(model, m=128):
     def mk(name, C, level):
         slots[name] = Slot(name, level, C, list(range(C)) + [-1] * (up32(C) - C))
 
+    def mk_slice(name, src_name, s_, e_):
+        src = slots[src_name]
+        idx = [i for i, ch in enumerate(src.li) if s_ <= ch < e_]
+        if not idx or idx[-1] - idx[0] + 1 != len(idx):
+            raise PlanError(
+                f"slice {name} of {src.name} [{s_}:{e_}] is not contiguous "
+                "in stored channel order"
+            )
+        a = (idx[0] // 32) * 32
+        b = up32(idx[-1] + 1)
+        li = [(src.li[i] - s_) if (s_ <= src.li[i] < e_) else -1 for i in range(a, b)]
+        sl = Slot(name, src.level, e_ - s_, li)
+        sl.region = "view:" + src_name
+        sl.c0 = a
+        slots[name] = sl
+        slice_meta[name] = (src_name, s_, e_)
+        return sl
+
     npu_convs, host_nodes = [], []
-    mk("images", 3, 320)
+    head_tensors_ordered = []
+    mk(inp_name, 3, inp_size)
     for n in nodes:
         t = n.op_type
         if t == "Conv":
+            if _is_dfl_conv(n, init):
+                continue
             w = init[n.input[1]]
-            if w.shape[0] == 1 and w.shape[1] == 16:
-                continue  # DFL expectation conv: CPU head
             out = silu.get(n.output[0], n.output[0])
             mk(out, w.shape[0], level_of(n.output[0]))
             npu_convs.append(n)
-        elif t == "Add":
-            a, b2 = slots[n.input[0]], slots[n.input[1]]
-            slots[n.output[0]] = Slot(n.output[0], a.level, a.C, a.li + b2.li)
+            if n.output[0] in head_boundary or out in head_boundary:
+                head_tensors_ordered.append(out)
+        elif t in ("Add", "Sum"):
+            ins_t = list(n.input)
+            base_sl = slots[ins_t[0]]
+            li = []
+            for inp in ins_t:
+                li += slots[inp].li
+            slots[n.output[0]] = Slot(n.output[0], base_sl.level, base_sl.C, li)
+            eff_inputs[n.output[0]] = ins_t
         elif t == "Concat":
+            # Coalesce consecutive inputs that are adjacent slices of the same source.
+            runs = []
+            for inp in n.input:
+                if inp in slice_meta:
+                    src_n, s0, e0 = slice_meta[inp]
+                    if (
+                        runs
+                        and runs[-1][0] == "run"
+                        and runs[-1][1] == src_n
+                        and runs[-1][3] == s0
+                    ):
+                        runs[-1][3] = e0
+                        runs[-1][4].append(inp)
+                    else:
+                        runs.append(["run", src_n, s0, e0, [inp]])
+                else:
+                    runs.append(["node", inp])
+            c_ins = []
+            for idx_r, r in enumerate(runs):
+                if r[0] == "node":
+                    c_ins.append(r[1])
+                elif len(r[4]) == 1:
+                    c_ins.append(r[4][0])
+                else:
+                    _, src_n, s0, e0, _ = r
+                    if s0 == 0 and e0 == slots[src_n].C:
+                        c_ins.append(src_n)
+                    else:
+                        coal_name = f"__coal_{n.output[0]}_{idx_r}"
+                        mk_slice(coal_name, src_n, s0, e0)
+                        c_ins.append(coal_name)
             li, off = [], 0
-            for i in n.input:
-                c = slots[i]
+            for inp in c_ins:
+                c = slots[inp]
                 li += [(x + off if x >= 0 else -1) for x in c.li]
                 off += c.C
-            slots[n.output[0]] = Slot(
-                n.output[0], slots[n.input[0]].level, off, li
-            )
+            slots[n.output[0]] = Slot(n.output[0], slots[c_ins[0]].level, off, li)
+            eff_inputs[n.output[0]] = c_ins
         elif t in ("Slice", "Split"):
-            src = slots[n.input[0]]
             if t == "Slice":
                 parts = [
                     (n.output[0], int(init[n.input[1]][0]), int(init[n.input[2]][0]))
@@ -308,42 +484,90 @@ def build(model, m=128):
                     parts.append((o, acc, acc + sz))
                     acc += sz
             for o, s_, e_ in parts:
-                idx = [i for i, ch in enumerate(src.li) if s_ <= ch < e_]
-                assert (
-                    idx
-                    and idx[-1] - idx[0] + 1 == len(idx)
-                    and idx[0] % 32 == 0
-                ), f"slice {o} of {src.name} is not a 32-aligned contiguous view"
-                slots[o] = Slot(o, src.level, e_ - s_, [src.li[i] - s_ for i in idx])
-                slots[o].region = "view:" + n.input[0]
-                slots[o].c0 = idx[0]
+                mk_slice(o, n.input[0], s_, e_)
         elif t in ("AveragePool", "MaxPool", "Resize"):
             src = slots[n.input[0]]
-            lvl = level_of(n.output[0]) if t != "AveragePool" else src.level
-            mk(n.output[0], src.C, lvl)
+            if t == "MaxPool" and _has_dup_channels(src):
+                raise PlanError(
+                    f"MaxPool {n.name}: cannot follow Add/Sum directly on NPU"
+                )
+            if t == "AveragePool":
+                cons = consumers.get(n.output[0], [])
+                if (
+                    len(cons) == 1
+                    and cons[0].op_type == "Conv"
+                    and list(_attr(cons[0], "strides", [1, 1])) == [2, 2]
+                ):
+                    fused_avg.add(n.output[0])
+                    mk(n.output[0], src.C, src.level)
+                else:
+                    mk(n.output[0], src.C, level_of(n.output[0]))
+            else:
+                mk(n.output[0], src.C, level_of(n.output[0]))
             host_nodes.append(n)
     P.slots = slots
-    # ---- 2. slot assignment: concat / Add children live inside parent's region -------
-    parents = [n for n in nodes if n.op_type in ("Concat", "Add")]
+    P.head_tensors = head_tensors_ordered
+
+    # ---- 2. slot assignment: concat / Add / Sum children live in parent's region -----
+    parents = [n for n in nodes if n.op_type in ("Concat", "Add", "Sum")]
     assign = {}  # tensor -> (root region tensor, c0)
+    root_claims = {}  # root -> list of (lo, hi, owner_tensor)
     copies = []
+    copy_ops = {}  # parent_out -> list of (src_tensor, copy_slot_name)
+
+    def _overlaps_other(root, lo, hi, owner):
+        for a, b, who in root_claims.get(root, ()):
+            if who != owner and lo < b and a < hi:
+                return True
+        return False
+
     for n in reversed(parents):
         out = n.output[0]
         root, base = assign.get(out, (out, 0))
         assign.setdefault(out, (root, base))
         c = 0
-        for i in n.input:
-            s = slots[i]
-            target, c_t = i, c
+        new_inputs = []
+        for idx_i, inp in enumerate(eff_inputs[out]):
+            s = slots[inp]
+            w_s = len(s.li)
+            target, c_t = inp, c
             if s.region.startswith("view:"):
                 src_name = s.region[5:]
                 target, c_t = src_name, c - s.c0
-            if target in assign and assign[target] != (root, base + c_t):
-                copies.append((i, "already slotted elsewhere"))
+            pos = base + c_t
+            t_width = len(slots[target].li)
+            can_alias = pos >= 0 and (
+                assign[target] == (root, pos)
+                if target in assign
+                else (
+                    target in eff_inputs
+                    or not _overlaps_other(root, pos, pos + t_width, target)
+                )
+            )
+            if can_alias:
+                if target not in assign:
+                    assign[target] = (root, pos)
+                    if target not in eff_inputs:
+                        root_claims.setdefault(root, []).append(
+                            (pos, pos + t_width, target)
+                        )
+                new_inputs.append(inp)
             else:
-                assign[target] = (root, base + c_t)
-            c += len(s.li)
+                copy_name = f"__copy_{out}_{idx_i}"
+                copy_li = list(range(s.C)) + [-1] * (up32(s.C) - s.C)
+                slots[copy_name] = Slot(copy_name, s.level, s.C, copy_li)
+                cw = len(copy_li)
+                assign[copy_name] = (root, base + c)
+                root_claims.setdefault(root, []).append(
+                    (base + c, base + c + cw, copy_name)
+                )
+                copies.append((inp, copy_name))
+                copy_ops.setdefault(out, []).append((inp, copy_name))
+                new_inputs.append(copy_name)
+            c += w_s
+        eff_inputs[out] = new_inputs
     P.copies = copies
+
     # ---- 3. regions ------------------------------------------------------------------
     regions = {}
 
@@ -363,7 +587,7 @@ def build(model, m=128):
             src = slots[s.region[5:]]
             s.region, s.c0 = src.region, src.c0 + s.c0
     for t, s in slots.items():
-        if t == "images":
+        if t == inp_name:
             continue
         r = regions.setdefault(s.region, dict(level=s.level, pitch=0, members=[]))
         root_width = up32(len(slots[s.region].li)) if s.region in slots else 0
@@ -374,27 +598,27 @@ def build(model, m=128):
         r["level"] = slots[rid].level if rid in slots else r["level"]
     P.assign = assign
     P.regions = regions
+
     # ---- 4. arena: region bases, parity-plane regions, sink --------------------------
     base = 0
     for rid, r in regions.items():
-        if (
-            rid in slots
-            and slots[rid].region == rid
-            and any(
-                h.output[0] == rid and h.op_type == "AveragePool" for h in host_nodes
-            )
-        ):
+        if rid in fused_avg:
             r["skip"] = True  # AveragePool folded into host parity-plane split
             continue
         r["pix"] = plan.pix_count(r["level"], LAY, m)
         r["base"] = base
         base += r["pix"] * r["pitch"]
+
     # ---- 5. layers, planes, host passes, steps ---------------------------------------
     layers, steps, planes, w_off = [], [], {}, 0
     prod = {o: n for n in nodes for o in n.output}
     first_conv = True
     for n in nodes:
         t = n.op_type
+        if t in ("Concat", "Add", "Sum"):
+            for src_i, dst_c in copy_ops.get(n.output[0], ()):
+                steps.append(("host", HostPass("copy", src_i, dst_c, {})))
+            continue
         if t == "Conv" and n in npu_convs:
             attrs = {a.name: a for a in n.attribute}
             groups = attrs["group"].i if "group" in attrs else 1
@@ -403,7 +627,7 @@ def build(model, m=128):
             kh = w.shape[2]
             out = silu.get(n.output[0], n.output[0])
             mode = 1 if n.output[0] in silu else 0
-            from_image = first_conv and n.input[0] == "images"
+            from_image = first_conv and n.input[0] == inp_name
             if from_image:
                 P.layer0 = dict(node=n.name, w=w, b=b, out=out)
             first_conv = False
@@ -413,15 +637,15 @@ def build(model, m=128):
             wd = _dense(w, groups)
             if kind == "s" and from_image:
                 li = [0, 1, 2] + [-1] * 29
-                Hin = 320
+                Hin = inp_size
                 pl = plan.plane_pix(Hin, m)
                 planes[n.name] = dict(
                     E=base, O=base + pl * 32, pitch=32, pix=pl,
-                    src="images", avg=False, level=Hin,
+                    src=inp_name, avg=False, level=Hin, src_level=Hin,
                 )
                 base += 2 * pl * 32
                 steps.append(
-                    ("host", HostPass("planes_img", "images", n.name, planes[n.name]))
+                    ("host", HostPass("planes_img", inp_name, n.name, planes[n.name]))
                 )
                 in_base = planes[n.name]["E"]
                 in_P = 32
@@ -430,18 +654,16 @@ def build(model, m=128):
                 lvl = Hin
             elif kind == "s":
                 t_in = n.input[0]
-                avg = (
-                    prod.get(t_in) is not None
-                    and prod[t_in].op_type == "AveragePool"
-                )
+                avg = t_in in fused_avg
                 src_t = prod[t_in].input[0] if avg else t_in
                 isl = slots[src_t]
                 li = isl.li
                 Hin = isl.level
-                pl = plan.plane_pix(Hin, m)
+                H_even = Hin + 1 if Hin % 2 else Hin
+                pl = plan.plane_pix(H_even, m)
                 planes[n.name] = dict(
                     E=base, O=base + pl * len(li), pitch=len(li), pix=pl,
-                    src=src_t, avg=avg, level=Hin,
+                    src=src_t, avg=avg, level=H_even, src_level=Hin,
                 )
                 base += 2 * pl * len(li)
                 hp_kind = "planes_avg" if avg else "planes"
@@ -452,7 +674,7 @@ def build(model, m=128):
                 in_P = len(li)
                 in_c0 = 0
                 ib2 = planes[n.name]["O"]
-                lvl = Hin
+                lvl = H_even
             else:
                 isl = slots[n.input[0]]
                 li = isl.li
@@ -478,9 +700,28 @@ def build(model, m=128):
                 w_off += (spec.K + 32) * spec.N
                 layers.append(Layer(n.name, spec, sw[o0:o1], b[o0:o1], out, e, o0))
                 steps.append(("layer", len(layers) - 1))
-        elif t in ("MaxPool", "Resize"):
-            hp_kind = "maxpool" if t == "MaxPool" else "resize"
-            steps.append(("host", HostPass(hp_kind, n.input[0], n.output[0], {})))
+        elif t == "AveragePool" and n.output[0] not in fused_avg:
+            steps.append(("host", HostPass("avgpool", n.input[0], n.output[0], {})))
+        elif t == "MaxPool":
+            ks = int(_attr(n, "kernel_shape", [5, 5])[0])
+            st = int(_attr(n, "strides", [1, 1])[0])
+            pd = int(_attr(n, "pads", [2, 2, 2, 2])[0])
+            steps.append(
+                (
+                    "host",
+                    HostPass(
+                        "maxpool",
+                        n.input[0],
+                        n.output[0],
+                        {"k": ks, "stride": st, "pad": pd},
+                    ),
+                )
+            )
+        elif t == "Resize":
+            scale = _resize_scale(n, init, shapes, n.name or n.output[0])
+            steps.append(
+                ("host", HostPass("resize", n.input[0], n.output[0], {"scale": scale}))
+            )
     P.layers, P.steps, P.planes = layers, steps, planes
     P.sink = base
     P.sink_size = 4 * m * 32 * 2
@@ -516,7 +757,7 @@ def check(P):
             errs.append(f"layer {i}: drained span exceeds pitch")
     by_region = {}
     for t, s in P.slots.items():
-        if t == "images":
+        if t == getattr(P, "input_name", "images"):
             continue
         by_region.setdefault(s.region, []).append((s.c0, s.c0 + len(s.li), t))
     for rid, lst in by_region.items():
