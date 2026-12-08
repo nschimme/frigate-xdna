@@ -201,6 +201,17 @@ The scripts read `MODELS` (`/models`), `IMAGES` (`/images`), `WORK` (`/work`), `
 images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a person
 (`BENCH_IMAGE`). Hardware-free tests run on the host with `make test`.
 
+## Worker image (unpublished build target)
+
+`packaging/xdna1/Containerfile.worker` builds the serving side only: a builder stage compiles
+`libhostpass.so` (`make build-hostpass`), builds the wheel and **fails unless it contains the C
+source, sigtables, kernel source, `libhostpass.so` and an executable launcher**; the runtime stage
+has no compiler, installs the wheel into a `--system-site-packages` venv (pyxrt comes from
+`python3-xrt`), writes `python.path` next to the installed launcher, and smoke-tests the worker
+import, the packaged library and the launcher (no device). The AIE compile toolchain is not in this
+image. Built locally only (`podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .`).
+`onnxruntime` and `numpy` are unpinned there.
+
 ## Decode semantics across backends
 
 Both backends return Frigate's `[20, 6]` rows `[class_id, score, y1, x1, y2, x2]`, descending score,

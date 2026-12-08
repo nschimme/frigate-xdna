@@ -1,0 +1,67 @@
+# XDNA1 serving worker image: the installed frigate_xdna package, its worker
+# interpreter and the prebuilt libhostpass.so. No compiler at runtime.
+# The AIE compile toolchain (mlir_aie / llvm-aie) is deliberately NOT here: the
+# compiler and native-inference environments stay separate (AGENTS.md).
+# Build from the repository root:
+#   podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .
+FROM docker.io/library/ubuntu:26.04 AS build
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      gcc libc6-dev make python3 python3-venv python3-pip \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY pyproject.toml README.md Makefile ./
+COPY src src
+RUN python3 -m venv /build/venv && /build/venv/bin/pip install --no-cache-dir numpy build setuptools wheel
+RUN make build-hostpass PY=/build/venv/bin/python \
+ && /build/venv/bin/python -m build --wheel --no-isolation --outdir /wheels .
+# The build fails unless the wheel carries everything the worker needs, with the
+# launcher executable (without the exec bit spawn fails with WORKER_MISSING).
+RUN /build/venv/bin/python - <<'PY'
+import glob, zipfile
+whl = glob.glob("/wheels/*.whl")
+assert len(whl) == 1, whl
+z = zipfile.ZipFile(whl[0])
+names = z.namelist()
+P = "frigate_xdna/backends/xdna1/"
+for want in ("hostpass.c", "libhostpass.so", "silu_sigtable.npy",
+             "silu_sigtable_have.npy", "kernels/aie/mm_bias_silu_bf16.cc",
+             "fxdna-worker-xdna1", "fxdna_worker_xdna1.py"):
+    assert P + want in names, f"wheel is missing {want}"
+mode = (z.getinfo(P + "fxdna-worker-xdna1").external_attr >> 16) & 0o777
+assert mode & 0o111, f"launcher not executable: {oct(mode)}"
+print("wheel ok:", whl[0], oct(mode))
+PY
+
+FROM docker.io/library/ubuntu:26.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libxrt-npu2 libxrt-utils-npu python3-xrt python3 python3-venv python3-pip \
+      pciutils kmod \
+ && rm -rf /var/lib/apt/lists/*
+# --system-site-packages: pyxrt comes from python3-xrt.
+RUN python3 -m venv --system-site-packages /opt/fxdna/venv
+COPY --from=build /wheels /tmp/wheels
+RUN /opt/fxdna/venv/bin/pip install --no-cache-dir /tmp/wheels/*.whl \
+      numpy onnxruntime onnx==1.23.0 pyzmq==27.2.0 \
+ && rm -rf /tmp/wheels \
+ && D=$(/opt/fxdna/venv/bin/python -c "import frigate_xdna.backends.xdna1 as m, os; print(os.path.dirname(m.__file__))") \
+ && echo /opt/fxdna/venv/bin/python > "$D/python.path" \
+ && chmod 644 "$D/python.path"
+# Smoke test (no device): the worker module imports, the packaged library is
+# found and trusted, and the launcher is executable.
+RUN /opt/fxdna/venv/bin/python - <<'PY'
+import os
+import frigate_xdna.backends.xdna1.fxdna_worker_xdna1 as w
+from frigate_xdna.backends.xdna1 import hostpass
+assert w._IMPORT_ERROR is None, w._IMPORT_ERROR
+so = hostpass._resolve_so()
+assert so.endswith("libhostpass.so") and os.path.dirname(so) == hostpass._here, so
+launcher = os.path.join(hostpass._here, "fxdna-worker-xdna1")
+assert os.access(launcher, os.X_OK), launcher
+print("worker image smoke ok:", so)
+PY
+ENV FXDNA_BACKEND=xdna1
+WORKDIR /opt/detector
+COPY packaging/xdna1/check_env.sh packaging/xdna1/check_env.sh
+CMD ["packaging/xdna1/check_env.sh"]
