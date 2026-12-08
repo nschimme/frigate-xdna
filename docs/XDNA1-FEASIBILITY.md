@@ -317,7 +317,7 @@ The generator now takes a per-layer table `M:K:N,...` (each layer has its own M;
 layers read an ACT scratch region, every layer writes the ACT output region; weights packed in W; three buffers
 total). `make_table.py` derives the table from the ONNX with the padded-width layout (M = H x (W+2) rounded to
 the m*4 row block; K = Cin x kh x kw dense, 3x3 as K = 9*Cin, grouped convs as dense block-diagonal; N padded to
-128). Dummy data, bf16 -> bf16, warning-free, 139 layers, one dispatch, output nonzero, readbacks identical:
+128). Dummy data, bf16 -> bf16, warning-free, 139 layers, one dispatch. **Timing only: no layer-to-layer data path is exercised** (layers >= 1 all read an ACT scratch region that no layer writes, so they multiply zeros; "output nonzero" holds only because layer 0's output region survives, and identical readbacks of mostly-zero data prove nothing). The uniform `whole_array_chainN.py` runs remain the correctness evidence:
 
 | tile (m,k,n) | instruction stream | padded GFLOP | frame time p50 / p95 | fps | host CPU / dispatch | effective |
 |---|---|---|---|---|---|---|
@@ -332,3 +332,31 @@ the 3x3 shifted-tap A walk (one more descriptor dimension), fp32 accumulation + 
 non-conv ops (Add 32, Concat 25, Slice/Split 14, Resize 2, pools 6, which become offsets or small kernels), stride-2
 layers' special handling, the first layer's Cin=3 and the NCHW f32 -> padded HWC bf16 conversion. So ~20-25 ms is a
 floor for the conv part, not the frame time; the assumed gate (>= 30 fps, < 5% of a core) remains plausible.
+
+## Per-frame host work (numpy, `tools/xdna1/host_cost.py`, 200 runs, this host)
+Frigate sends float32 NCHW (1x3x320x320). Costs on the CPU per frame:
+
+| step | median | p95 |
+|---|---|---|
+| NCHW f32 -> HWC bf16 (numpy) | 2.52 ms | 3.94 ms |
+| ... plus layer-0 3x3/s2 im2col into padded rows (numpy) | 9.21 ms | 12.54 ms |
+| head: argmax class logits, DFL softmax only on passing anchors (OGX-style threshold-before-decode) | 0.16 ms | 0.18 ms |
+
+The CPU budget at 30 fps and < 5% of a core is ~1.7 ms per frame in total. Consequences:
+- **No host im2col**, and **no numpy for the input path**: it alone exceeds the budget. Input conversion has to be
+  native (C++ in the worker; ~0.3 ms is plausible for 307k elements but unmeasured) or move to the NPU
+  (`ml/cast_f32_bf16`, plus layout via DMA access patterns).
+- Layer 0 (3x3/s2, Cin=3) plan: pad Cin to 4 so each dx-triple is 12 contiguous bf16 (24 bytes, 4-byte aligned),
+  store the input as a zero-bordered (H+2)x(W+2)x4 bf16 map, and walk the taps with stride 2 on the DMA, as for the
+  other 3x3 layers (no 9x expansion in DDR).
+- The head is cheap (0.16 ms) once it only decodes anchors above the score threshold.
+
+## SiLU epilogue and L1 budget (read, not yet built)
+`ml/mm_activation_epilogue` runs on NPU1 (`run.lit` requires `ryzen_ai_npu1`): kernel
+`mm_activation_epilogue_row(const float* c_in, float* c_out, int n, int mode)` (0 identity, 1 SiLU, 2 GELU, 3 ReLU);
+SiLU on AIE2 uses the `getTanhBf16` table (atol 0.05 in its test). It is **f32 -> f32**, not fused into the GEMM and not
+bf16-out, and it does not mask borders. A GEMM core with fp32 accumulation + SiLU + bf16 output needs: the f32 matmul
+accumulator tile, an in-place epilogue (separate in/out f32 buffers would not fit), a f32 -> bf16 cast into the output
+fifo, and a border-mask step. L1 at m=128, k=n=32: A 2x8 KB + B 2x2 KB + f32 C 16 KB + bf16 out 2x8 KB = 52 KB of the
+64 KB (plus ~3.3 KB stack and tables); a second f32 buffer would exceed it. If it does not fit once built, the floor is
+the m=64 result (25 ms), not 20 ms. Neither configuration is built yet, so the ~20 ms figure remains a GEMM-only floor.
