@@ -1,0 +1,43 @@
+# Fork-only: build the XDNA1 appliance image and push it to this repository
+# owner's GHCR. Triggered by a tag named xdna1-alpha.* (deliberately not v*, so
+# release.yml, which needs the private XDNA2 vendor payload, never runs).
+# No device is needed to build; nothing here touches an NPU.
+name: XDNA1 alpha image
+on:
+  push:
+    tags:
+      - "xdna1-alpha.*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: xdna1-alpha
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/frigate-xdna"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build -f packaging/xdna1/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${GITHUB_REF_NAME}" \
+            --label "org.opencontainers.image.licenses=MIT for project source; Apache-2.0 WITH LLVM-exception components; see /opt/fxdna/legal" \
+            -t "$IMAGE:${GITHUB_REF_NAME}" .
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${GITHUB_REF_NAME}"
+          docker image inspect "$IMAGE:${GITHUB_REF_NAME}" --format '{{index .RepoDigests 0}}' || true
