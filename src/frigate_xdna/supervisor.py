@@ -1435,7 +1435,7 @@ class Supervisor:
                                    worker.generation, timeout_s)
             except _native.WorkerError as e:
                 if e.code in ("DEVICE_FAULT", "WORKER_DEAD", "WORKER_IO",
-                              "INFER_SHORT", "WORKER_SPAWN"):
+                              "INFER_SHORT", "WORKER_SPAWN", "INVALID_RESULT"):
                     self._drop_worker(f"WORKER_{e.code}")
                 if e.code == "TIMEOUT":
                     # Bounded receive expired; the child was not

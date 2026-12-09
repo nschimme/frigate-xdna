@@ -320,15 +320,23 @@ class TestNativeDflAndOps(unittest.TestCase):
             g0 = plan.geo(s0_c.level, "shr")
             saved = a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0]
             a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0] = 0x7FC0
-            with self.assertRaises(ValueError):
+            with self.assertRaises(hostpass.NonFiniteOutput):
                 hpx.decode_dfl_heads()
             a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0] = saved
 
             s0_b = P.slots["h_0_box"]
             r0_b = P.regions[s0_b.region]
             a16[r0_b["base"] + g0["O"] * r0_b["pitch"] + s0_b.c0 + 5] = 0x7F80
-            with self.assertRaises(ValueError):
+            with self.assertRaises(hostpass.NonFiniteOutput):
                 hpx.decode_dfl_heads()
+            a16[r0_b["base"] + g0["O"] * r0_b["pitch"] + s0_b.c0 + 5] = 0
+
+            # reg_max outside 1..64 would overflow the C stack buffer: refused
+            for bad in (0, 65):
+                hpx._dfl["reg_max"] = bad
+                with self.assertRaises(ValueError) as cm:
+                    hpx.decode_dfl_heads()
+                self.assertNotIsInstance(cm.exception, hostpass.NonFiniteOutput)
 
 
 if __name__ == "__main__":

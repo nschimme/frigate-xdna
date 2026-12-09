@@ -344,6 +344,8 @@ class NpuPipeline:
         if not np.isfinite(x_chw).all():
             raise ValueError("tensor contains NaN/Inf")
         raw = self.infer_raw(x_chw)
+        if not np.isfinite(raw[0]).all():
+            raise hostpass.NonFiniteOutput("raw output contains NaN/Inf")
         sz = float(getattr(self.P, "input_size", 320))
         prof = RawYoloProfile(
             layout="cxcywh",

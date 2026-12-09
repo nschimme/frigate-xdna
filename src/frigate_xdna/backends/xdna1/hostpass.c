@@ -136,12 +136,19 @@ static inline void store_px(u16 *a, Map d, int y, int x, const u16 *src, const i
 }
 
 /* generalized separable max-pool (5x5 s1 p2 or 3x3 s2 p1; -inf outside). */
-void hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int stride, int pad) {
+int hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int stride, int pad) {
     int Ls = s.lvl, Ld = d.lvl, w = s.w;
     u16 stack_res[2048];
     float stack_m[2048];
     u16 *res = w <= 2048 ? stack_res : (u16 *)malloc((size_t)w * sizeof(u16));
     float *m = w <= 2048 ? stack_m : (float *)malloc((size_t)w * sizeof(float));
+    if (!res || !m) {
+        if (w > 2048) {
+            free(res);
+            free(m);
+        }
+        return -2;
+    }
     for (int y = 0; y < Ls; y++) {
         for (int ox = 0; ox < Ld; ox++) {
             float *t = tmp + ((long)y * Ld + ox) * w;
@@ -192,13 +199,17 @@ void hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int st
     if (m != stack_m) {
         free(m);
     }
+    return 0;
 }
 
 /* standalone 2x2 stride-1 average pool (ADown); d.lvl == s.lvl - 1 */
-void hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
+int hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
     int Ld = d.lvl, w = s.w;
     u16 stack_res[2048];
     u16 *res = w <= 2048 ? stack_res : (u16 *)malloc((size_t)w * sizeof(u16));
+    if (!res) {
+        return -2;
+    }
     for (int y = 0; y < Ld; y++) {
         for (int x = 0; x < Ld; x++) {
             const u16 *p00 = a + PIX(s, y, x);
@@ -215,6 +226,7 @@ void hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
     if (res != stack_res) {
         free(res);
     }
+    return 0;
 }
 
 /* nearest integer-factor resize */
@@ -270,7 +282,9 @@ static int cmp_cand(const void *pa, const void *pb) {
 
 /* Threshold-before-decode DFL head + class-aware NMS directly from NPU bf16 arena.
  * box_lmaps: n_scales * (4 * reg_max) indices; cls_lmaps: n_scales * num_classes indices.
- * Returns 0 on success, -1 if any head logit is NaN/Inf. */
+ * Returns 0 on success, -1 if any head logit is NaN/Inf (a device fault, not a client
+ * error), -2 on allocation failure, -3 on arguments outside the supported range
+ * (reg_max 1..64, positive class/anchor counts). */
 int hp_decode_dfl_heads(
     const u16 *a,
     const Map *box_maps,
@@ -288,6 +302,9 @@ int hp_decode_dfl_heads(
     int max_det,
     float *out_det
 ) {
+    if (reg_max < 1 || reg_max > 64 || num_classes < 1 || n_scales < 1 || max_det < 1) {
+        return -3;
+    }
     memset(out_det, 0, (size_t)max_det * 6 * sizeof(float));
     int box_ch = 4 * reg_max;
     long total_anchors = 0;
@@ -303,7 +320,7 @@ int hp_decode_dfl_heads(
     size_t n_cand = 0;
     DetCand *cands = (DetCand *)malloc(cap * sizeof(DetCand));
     if (!cands) {
-        return -1;
+        return -2;
     }
     int anchor_idx = 0;
     for (int s = 0; s < n_scales; s++) {
@@ -365,7 +382,7 @@ int hp_decode_dfl_heads(
                             DetCand *nc = (DetCand *)realloc(cands, cap * sizeof(DetCand));
                             if (!nc) {
                                 free(cands);
-                                return -1;
+                                return -2;
                             }
                             cands = nc;
                         }
@@ -390,7 +407,7 @@ int hp_decode_dfl_heads(
     unsigned char *sup = (unsigned char *)calloc(n_cand ? n_cand : 1, 1);
     if (!sup) {
         free(cands);
-        return -1;
+        return -2;
     }
     int kept = 0;
     for (size_t i = 0; i < n_cand && kept < max_det; i++) {

@@ -25,11 +25,12 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 try:
-    from . import npu_pipeline
+    from . import hostpass, npu_pipeline
 
     _IMPORT_ERROR = None
 except Exception as _e:  # noqa: BLE001 - reported on LOAD, never a silent exit
-    npu_pipeline, _IMPORT_ERROR = None, f"{type(_e).__name__}: {_e}"
+    npu_pipeline = hostpass = None
+    _IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
 PROTOCOL = 1
 MAX_HEADER = 16 * 1024
@@ -197,10 +198,17 @@ def main(argv):
                 x = np.frombuffer(payload_mv, dtype=np.float32).reshape(shape)
                 det = pipe.infer_detections(x)
                 body = np.ascontiguousarray(det, dtype="<f4").tobytes()
-                if len(body) != RESULT_BYTES or not np.isfinite(det).all():
+                if not np.isfinite(det).all():
+                    fail("RESULT", "DEVICE_FAULT", "non-finite decoded result")
+                    return 3
+                if len(body) != RESULT_BYTES:
                     fail("RESULT", "INVALID_RESULT", "decoded frame malformed")
                     continue
                 send(sock, dict(base, message_type="RESULT"), body)
+            except hostpass.NonFiniteOutput as e:
+                # Non-finite NPU output: a device fault, never a client error.
+                fail("RESULT", "DEVICE_FAULT", str(e))
+                return 3
             except ValueError as e:
                 fail("RESULT", "INVALID_TENSOR", str(e))
             except Exception as e:  # noqa: BLE001

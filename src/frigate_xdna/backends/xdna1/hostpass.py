@@ -26,6 +26,17 @@ class Map(ctypes.Structure):
     ]
 
 
+class NonFiniteOutput(ValueError):
+    """NaN/Inf in what the NPU produced. A device-side fault (the worker reports
+    DEVICE_FAULT and exits), unlike a non-finite client input, which is a plain
+    ValueError (INVALID_TENSOR)."""
+
+
+def _check_alloc(rc):
+    if rc != 0:
+        raise MemoryError("hostpass pool: allocation failed")
+
+
 GCC_FLAGS = ("-O3", "-march=x86-64-v3", "-ffp-contract=off", "-shared", "-fPIC")
 
 
@@ -98,14 +109,14 @@ def _lib(path=None):
         "hp_planes",
         "hp_planes_img",
         "hp_planes_img_chw",
-        "hp_maxpool",
-        "hp_avgpool",
         "hp_resize",
         "hp_copy",
         "hp_unpack",
     ):
         getattr(lib, fn).restype = None
     lib.hp_planes_img_chw_checked.restype = ctypes.c_int
+    lib.hp_maxpool.restype = ctypes.c_int
+    lib.hp_avgpool.restype = ctypes.c_int
     lib.hp_decode_dfl_heads.restype = ctypes.c_int
     return lib
 
@@ -235,8 +246,12 @@ class HostPasses:
             int(max_det),
             out.ctypes.data_as(ctypes.c_void_p),
         )
+        if rc == -1:
+            raise NonFiniteOutput("raw output contains NaN/Inf")
+        if rc == -2:
+            raise MemoryError("hostpass decode: allocation failed")
         if rc != 0:
-            raise ValueError("raw output contains NaN/Inf")
+            raise ValueError(f"hostpass decode rejected its arguments (rc={rc})")
         return out
 
     def run_planes_img_chw_checked(self, hp, img_chw):
@@ -311,13 +326,15 @@ class HostPasses:
         if hp.kind == "copy":
             self.L.hp_copy(self.ap, s, d, cp)
         elif hp.kind == "avgpool":
-            self.L.hp_avgpool(self.ap, s, d, cp)
+            _check_alloc(self.L.hp_avgpool(self.ap, s, d, cp))
         elif hp.kind == "maxpool":
             k = int(hp.info.get("k", 5))
             st = int(hp.info.get("stride", 1))
             pd = int(hp.info.get("pad", 2))
             self._ensure_tmp(s.lvl * d.lvl * s.w)
-            self.L.hp_maxpool(self.ap, s, d, cp, self._tmp_ptr, k, st, pd)
+            _check_alloc(
+                self.L.hp_maxpool(self.ap, s, d, cp, self._tmp_ptr, k, st, pd)
+            )
         else:
             sc = int(hp.info.get("scale", 2))
             self.L.hp_resize(self.ap, s, d, cp, sc)
