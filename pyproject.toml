@@ -23,7 +23,7 @@ fxdna = "frigate_xdna.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"frigate_xdna.backends.xdna1" = ["*.c", "*.npy", "*.so", "fxdna-worker-xdna1"]
+"frigate_xdna.backends.xdna1" = ["*.c", "*.npy", "fxdna-worker-xdna1"]
 "frigate_xdna.backends.xdna1.kernels" = ["aie/*.cc"]
 
 # Coverage (Task 8.3.5): measures first-party Python product code.

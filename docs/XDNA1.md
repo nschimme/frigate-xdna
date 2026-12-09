@@ -159,7 +159,7 @@ python3 -m frigate_xdna health --ready                                  # exit 0
 | `FXDNA_BACKEND` | unset (vendor backend) | `xdna1` selects this backend |
 | `FXDNA_XDNA1_PYTHON` | the running interpreter | interpreter that has mlir-aie, llvm-aie, onnx (compile only) |
 | `FXDNA_XDNA1_TOOLS` | `src/frigate_xdna/backends/xdna1` (package) | directory holding the worker launcher; a dir with its own compile_model.py overrides the compiler entry |
-| `HOSTPASS_LIB`, `HOSTPASS_BUILD` | packaged `libhostpass.so` | Dev/test only: they apply to in-process use (tests, `eval_native_hw.py`), **not** to the worker, whose environment is minimal (no `HOME`, no `HOSTPASS_*`) and which only finds the packaged library (`make build-hostpass`) or, failing that, builds under the passwd home's `~/.cache/frigate-xdna`. The library, and its directory, must be owned by the user or root and not group/world-writable. No gcc is needed at runtime once `make build-hostpass` has run; neither the image nor the e2e scripts run it yet. |
+| `HOSTPASS_LIB`, `HOSTPASS_BUILD` | packaged `libhostpass.so` | Dev/test only: they apply to in-process use (tests, `eval_native_hw.py`), **not** to the worker, whose environment is minimal (no `HOME`, no `HOSTPASS_*`) and which only finds the packaged library (`make build-hostpass`, shipped beside the module by the image; not in the wheel) or, failing that, builds under the passwd home's `~/.cache/frigate-xdna`. The library, and its directory, must be owned by the user or root and not group/world-writable. No gcc is needed at runtime once `make build-hostpass` has run; neither the image nor the e2e scripts run it yet. |
 | `FXDNA_XDNA1_JOBS` | 4 | parallel instruction-stream builds |
 | `FXDNA_XDNA1_LIBS`, `FXDNA_XDNA1_XRT_ROOT` | `/usr/lib/x86_64-linux-gnu`, `/usr` | XRT locations for the worker child |
 
@@ -201,33 +201,42 @@ The scripts read `MODELS` (`/models`), `IMAGES` (`/images`), `WORK` (`/work`), `
 images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a person
 (`BENCH_IMAGE`). Hardware-free tests run on the host with `make test`.
 
-## Appliance image (local build target)
+## Appliance image (`packaging/xdna1/Containerfile.appliance`)
 
-`packaging/xdna1/Containerfile.worker` builds the whole XDNA1 service. A builder stage compiles
-`libhostpass.so` (`make build-hostpass`), builds the wheel and **fails unless it contains the C
-source, sigtables, kernel source, `libhostpass.so` and an executable launcher**. The runtime stage
-has no C compiler and two separate venvs: `/opt/fxdna/venv` (serving: numpy, onnxruntime, pyzmq,
-`--system-site-packages` for pyxrt from `python3-xrt`; `python.path` is written next to the
-launcher) and `/opt/fxdna/compile-venv` (mlir_aie and llvm-aie at the versions in
-`THIRD_PARTY_NOTICES.md`, onnx, numpy, and `frigate_xdna` installed without deps; no onnxruntime).
-`FXDNA_XDNA1_PYTHON` points at the compile venv. The default command is `serve`:
+The whole XDNA1 service in one image, structured like the vendor image (`packaging/Dockerfile`):
+non-root user `10001`, `fxdna` as entrypoint with `serve` as the default command, `/data` volume,
+licence notices under `/opt/fxdna/legal/` (`THIRD_PARTY_NOTICES.md` and `licenses/`: the image
+redistributes the mlir-aie-derived kernels and the `mlir_aie` / `llvm-aie` wheels).
+
+* Builder stage: compiles `libhostpass.so`, builds the wheel and **fails unless the wheel contains the
+  C source, sigtables, kernel source and an executable launcher, and no `.so`** (the `.so` is
+  x86-64-v3 specific, so it is installed beside the module by the runtime stage, root-owned `0755`).
+* Runtime stage: no C compiler; two separate venvs, both installed with `-c` constraints files
+  (`constraints-serve.txt`, `constraints-compile.txt`, the versions of the reviewed build):
+  `/opt/fxdna/venv` (serving: numpy, onnxruntime, pyzmq; `--system-site-packages` for pyxrt from
+  `python3-xrt`; `python.path` beside the launcher) and `/opt/fxdna/compile-venv` (`mlir_aie`,
+  `llvm-aie`, onnx, numpy; no onnxruntime). `FXDNA_XDNA1_PYTHON` points at the compile venv.
 
 ```bash
-podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .
-podman run --rm --device /dev/accel/accel0 --group-add keep-groups --ulimit memlock=-1 \
-  -v <data>:/data -v <models>:/models:ro -p 5555:5555 xdna-worker
+# build (repository root); builds locally, publishes nothing
+podman build -f packaging/xdna1/Containerfile.appliance -t xdna-appliance .
+
+# run with the NPU; the port is published on loopback only (use -p 5555:5555 to expose it to Frigate
+# on another host; there is no authentication on the endpoint). FXDNA_OFFLINE=true is needed for
+# local:// refs (no Frigate+ download).
+podman run -d --name fxdna --device /dev/accel/accel0 --group-add keep-groups --ulimit memlock=-1 \
+  -e FXDNA_OFFLINE=true -v <data>:/data -v <models>:/models:ro -p 127.0.0.1:5555:5555 xdna-appliance
+
+# prepare (compiles inside the image), activate (the worker LOAD), readiness gate
+podman exec fxdna fxdna prepare local://<model> --wait
+podman exec fxdna fxdna activate local://<model> --wait --timeout 90
+podman exec fxdna fxdna health --ready          # exit 0 only while serving
+
+podman stop -t 60 fxdna                         # graceful; do not kill -9 a worker that holds the NPU
 ```
 
-Checked without a device: build-time wheel gate and import smoke test; in the image, `--identity`
-(same hashes as a toolchain venv outside it) and one compile of a synthetic 56-node YOLOv9-T-like
-graph (6.8 s); `serve` refuses to start without the device node (no fake readiness), and
-`health --ready` is non-zero. **Serving on the NPU (one attempt series, 2026-12-08, Proxmox host, written approval):** the first
-LOAD failed with `INVALID_MODEL` before touching the device (two flat imports missed by the package
-move, fixed in `560fb80`); on the rebuilt image `prepare` (in-image compile, 18-class 320x320),
-`activate` (LOAD) and `health --ready` succeeded, and 20 Frigate-style requests over ZMQ with synthetic
-images matched the ONNX Runtime reference on 18/18 detections. This is a smoke test, not an accuracy,
-soak or benchmark result, and it did not use the production Plus model contract.
-`onnxruntime` and `numpy` are unpinned in the serving venv.
+Frigate can also upload the model over ZMQ (the handshake), which prepares and loads it without
+`prepare`/`activate`. Without the device node `serve` refuses to start (no fake readiness).
 
 ## Decode semantics across backends
 

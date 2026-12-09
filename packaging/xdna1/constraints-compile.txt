@@ -1,0 +1,13 @@
+# XDNA1 appliance compile venv (/opt/fxdna/compile-venv): AIE toolchain closure
+# of the 2026-12-08 reviewed build. mlir_aie and llvm-aie are pinned on the
+# install line (they come from the upstream wheel indexes); keep them in step
+# with THIRD_PARTY_NOTICES.md.
+cloudpickle==3.1.3
+eudsl-python-extras==0.1.0.20261101.540+19d4144
+ml_dtypes==0.7.0
+mlir-aie==1.4.6.dev116+g0b57a9b
+llvm-aie==22.0.0.2026120415+f09f544d
+numpy==2.5.5
+onnx==1.23.0
+protobuf==7.36.2
+typing_extensions==4.16.0

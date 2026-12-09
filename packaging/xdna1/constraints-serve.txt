@@ -1,0 +1,16 @@
+# XDNA1 appliance serving venv (/opt/fxdna/venv): versions resolved by the
+# 2026-12-08 reviewed build. Direct deps: numpy onnxruntime onnx pyzmq requests.
+certifi==2026.11.20
+charset-normalizer==3.5.3
+flatbuffers==25.12.19
+idna==3.21
+ml_dtypes==0.7.0
+numpy==2.5.5
+onnx==1.23.0
+onnxruntime==1.32.0
+packaging==26.0
+protobuf==7.36.2
+pyzmq==27.2.0
+requests==2.34.2
+typing_extensions==4.16.0
+urllib3==2.8.0
