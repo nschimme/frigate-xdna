@@ -1,0 +1,10 @@
+# XDNA1 overlay (Ryzen 7040/8040, Phoenix / Hawk Point): same service, local image.
+# Build once:  podman build -f packaging/xdna1/Dockerfile -t xdna-appliance .
+# Usage:       docker compose -f compose.yaml -f compose.local.yaml -f compose.xdna1.yaml up -d xdna
+# `tools/detect-npu.sh` prints which overlay your host needs.
+# local:// models only (no Frigate+ download on this backend), so offline mode is set.
+services:
+  xdna:
+    image: ${FXDNA_IMAGE:-localhost/xdna-appliance:latest}
+    environment:
+      FXDNA_OFFLINE: "true"

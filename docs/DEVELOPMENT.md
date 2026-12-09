@@ -32,6 +32,14 @@ Pin manager and compiler dependencies separately. CI must not download
 mutable `latest` dependencies or run tests from Frigate `dev` and
 describe them as 0.18.0 compatibility.
 
+## Images
+
+Two appliance images, kept separate (different hardware stack and licence scope; see
+`docs/XDNA1.md`): XDNA2 `packaging/Dockerfile` (private vendor input) and XDNA1
+`packaging/xdna1/Dockerfile` (public inputs only; built in CI without pushing).
+`packaging/xdna1/Dockerfile.dev` is the XDNA1 hardware-work toolchain image.
+Run `tools/detect-npu.sh` to see which one a host needs.
+
 ## Vendor/build inputs
 
 Maintain a file-level `vendor.lock.json` including complete digest, source package/version, path, size, governing notice and purpose. The audited compiler tar can be a private CI input; do not publish it standalone. Only the incorporated appliance follows the accepted distribution route.

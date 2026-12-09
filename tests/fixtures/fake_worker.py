@@ -16,6 +16,8 @@ design, so no configuration passes through environ):
   --expect-shape DIMS require INFER tensor_spec.shape == DIMS
                       (comma separated); else INVALID_TENSOR
   --sleep S           sleep S seconds before each INFER reply
+  --sleep-once S      sleep S seconds before the FIRST INFER reply only
+  --frame rid         result bytes are the request id (low byte), to tell replies apart
   --exit N            exit(N) immediately (death simulation)
   --die-on infer|load
                       os._exit(1) on that message (crash simulation)
@@ -96,6 +98,7 @@ def main():
     if expect_shape:
         expect_shape = [int(v) for v in expect_shape.split(",")]
     sleep_s = float(parse_arg(sys.argv, "--sleep", "0") or 0)
+    sleep_once = float(parse_arg(sys.argv, "--sleep-once", "0") or 0)
     die_on = parse_arg(sys.argv, "--die-on", "") or ""
     ignore_shutdown = parse_arg(sys.argv, "--ignore-shutdown",
                                 None) is not None
@@ -159,6 +162,9 @@ def main():
         if mt == "INFER":
             if sleep_s:
                 time.sleep(sleep_s)
+            if sleep_once:
+                time.sleep(sleep_once)
+                sleep_once = 0.0
             spec = header.get("tensor_spec") or {}
             if expect_shape and list(spec.get("shape", [])) \
                     != expect_shape:
@@ -180,7 +186,8 @@ def main():
                             "payload_length": RESULT_BYTES},
                      b"\x00" * RESULT_BYTES)
                 continue
-            body = frame_bytes(frame_kind)
+            body = (bytes([rid & 0xFF]) * RESULT_BYTES
+                    if frame_kind == "rid" else frame_bytes(frame_kind))
             send(sock, {"protocol_version": 1, "message_type": "RESULT",
                         "request_id": rid,
                         "worker_generation": generation,

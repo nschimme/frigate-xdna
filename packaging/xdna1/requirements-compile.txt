@@ -1,0 +1,28 @@
+# XDNA1 appliance compile venv (/opt/fxdna/compile-venv): AIE toolchain closure.
+# Hash-pinned (--require-hashes); mlir_aie and llvm-aie come from the upstream wheel
+# indexes (-f on the install line) and must match THIRD_PARTY_NOTICES.md.
+# eudsl-python-extras is bundled inside the mlir_aie wheel, not a separate dependency.
+cloudpickle==3.1.3 \
+    --hash=sha256:1654f4f18e416447210a63c5c25a135d65a292156aa5fa519dfa4baf7726dddb
+# cloudpickle-3.1.3-py3-none-any.whl
+ml_dtypes==0.7.0 \
+    --hash=sha256:d0e87fdd2d380fa32f45e117687070b0e312b9f9a431bb0555edcd3a7821cb1d
+# ml_dtypes-0.7.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+mlir-aie==1.4.6.dev116+g0b57a9b \
+    --hash=sha256:d68b48ff41856e6f47be74b1cde81e2b14cff7625781e2e9219bc51f3a4a27f3
+# mlir_aie-1.4.6.dev116+g0b57a9b-cp314-cp314-manylinux_2_35_x86_64.whl
+llvm-aie==22.0.0.2026120415+f09f544d \
+    --hash=sha256:596f45e759bb6892d67a8009a88958eaa21db0f978142facd065c6473fb92424
+# llvm_aie-22.0.0.2026120415+f09f544d-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+numpy==2.5.5 \
+    --hash=sha256:c48960d420e90cf305cb1fde0d4e6082cc90512cda87a9acf0b6e04e91cf4abe
+# numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+onnx==1.23.0 \
+    --hash=sha256:f336004196a22fbdc16c62e7f26f20635af1826db6147c80ff3b4b8d428fc7ef
+# onnx-1.23.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+protobuf==7.36.2 \
+    --hash=sha256:89f23aa53c24553a2416fd4fd1ec06f74fa42b14b546d8883128813f775bbfd2
+# protobuf-7.36.2-cp310-abi3-manylinux2014_x86_64.whl
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+# typing_extensions-4.16.0-py3-none-any.whl

@@ -1,5 +1,9 @@
 # CI gates — Frigate-XDNA (Task 8.3.5).
 #
+# Images: the XDNA1 appliance (open toolchain, no vendor payload) is built here
+# without pushing. The XDNA2 appliance needs the private vendor payload, so it is
+# built only by release.yml (workflow_dispatch dry-run never publishes).
+#
 # Hardware-free only. NPU/XDNA tests never run here (no device on
 # GitHub-hosted runners; vendor payloads and Plus credentials must never
 # enter CI artifacts). Each job is bounded with timeout-minutes: 10 to
@@ -103,3 +107,14 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@ba9859eae8dd6bd29e412f25ddbbef3d032000f4 # v8.2.2
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  xdna1-image:
+    name: XDNA1 appliance image build (no push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build packaging/xdna1/Dockerfile
+        run: docker build -f packaging/xdna1/Dockerfile -t xdna-appliance:ci .

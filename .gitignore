@@ -21,3 +21,6 @@ PLUS_API_KEY
 # Audited vendor payload (private B2 bundle, extracted for image builds
 # only; never committed — see packaging/vendor-bundle.json).
 packaging/vendor-input/
+tools/xdna1/python.path
+src/frigate_xdna/backends/xdna1/python.path
+src/frigate_xdna/backends/xdna1/libhostpass.so

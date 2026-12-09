@@ -9,6 +9,14 @@ one publication trigger (a pushed `v*` tag), so a version builds
 exactly once. Manual dispatch is dry-run only by construction and
 can never publish.
 
+CI coverage of the two images: `build.yml` builds the XDNA1 appliance
+(`packaging/xdna1/Dockerfile`) on every PR and push to
+`main`, without pushing it. The XDNA2 appliance needs the private vendor
+payload and is therefore built only by this workflow (a `workflow_dispatch`
+dry-run is the pre-tag check); there is no PR-time XDNA2 image build.
+Publishing an XDNA1 image is not part of this process and would need a
+separate distribution-scope review.
+
 The audited vendor payload is not in the repo and never enters CI
 artifacts: it ships as a content-pinned tarball in a PRIVATE Backblaze
 B2 bucket (`packaging/vendor-bundle.json` records bucket, bundle name

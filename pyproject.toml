@@ -22,6 +22,10 @@ fxdna = "frigate_xdna.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"frigate_xdna.backends.xdna1" = ["*.c", "*.npy", "fxdna-worker-xdna1"]
+"frigate_xdna.backends.xdna1.kernels" = ["aie/*.cc"]
+
 # Coverage (Task 8.3.5): measures first-party Python product code.
 # Tools/recipes are operator-run scripts verified by execution, not import
 # coverage; native C++ is covered by contract/hardware tests (see

@@ -29,12 +29,14 @@ def _send_all(sock: socket.socket, data: bytes) -> None:
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(mv[got:])
+        if r == 0:
             raise ConnectionError("ipc peer closed")
-        buf.extend(chunk)
+        got += r
     return bytes(buf)
 
 
@@ -56,8 +58,7 @@ def send_message(
     js = json.dumps(header, sort_keys=True).encode()
     if len(js) > MAX_HEADER_BYTES:
         raise ValueError("header too large")
-    _send_all(sock, struct.pack("!I", len(js)))
-    _send_all(sock, js)
+    _send_all(sock, struct.pack("!I", len(js)) + js)
     if payload:
         _send_all(sock, payload)
 

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Launcher for the XDNA1 worker: the supervisor starts workers with a minimal environment (PATH, LD_LIBRARY_PATH, XILINX_XRT), so the Python environment is resolved here.
+# D/python.path or tools/xdna1/python.path in a checkout (optional, one line: absolute path of the interpreter that has numpy, onnxruntime and pyxrt; a path, not a symlink, so a venv keeps its site-packages) wins over the system python3.
+D=$(cd "$(dirname "$0")" && pwd)
+PY=python3
+for P in "$D/python.path" "$D/../../../../tools/xdna1/python.path"; do [ -r "$P" ] && { PY=$(head -n1 "$P"); break; }; done
+SRC=$(cd "$D/../../.." && pwd)
+# PYTHONPATH outranks the interpreter's own site-packages: only use the package's
+# parent when it holds nothing else (a checkout's src/); otherwise frigate_xdna
+# must be installed in the worker interpreter.
+[ "$(ls -A "$SRC" | grep -v -e __pycache__ -e '\.egg-info$')" = frigate_xdna ] && export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m frigate_xdna.backends.xdna1.fxdna_worker_xdna1 "$@"

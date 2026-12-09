@@ -3,7 +3,7 @@
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=mitchins_frigate-xdna&metric=alert_status)](https://sonarcloud.io/summary/new-code?id=mitchins_frigate-xdna)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=mitchins_frigate-xdna&metric=coverage)](https://sonarcloud.io/summary/new-code?id=mitchins_frigate-xdna)
 
-Run Frigate object detection on the AMD Ryzen AI / XDNA2 NPU. It puts
+Run Frigate object detection on an AMD Ryzen AI NPU (XDNA2 or XDNA1). It puts
 an otherwise-idle NPU to work running the detection model; decoding,
 motion and resizing still happen on your CPU/GPU as Frigate configures.
 
@@ -12,8 +12,17 @@ motion and resizing still happen on your CPU/GPU as Frigate configures.
 - Compiles each model once and caches it; cached models work offline
 - No AMD SDK or manual XDNA compilation
 
-Tested on Ryzen AI Max 300 (Strix Halo) with Frigate 0.18. Other XDNA2
-chips are untested; XDNA1 is unsupported. Power draw has not been measured.
+## Supported hardware
+
+| NPU | Chips (PCI ID) | Image | Setup | Results |
+|---|---|---|---|---|
+| XDNA2 | Ryzen AI Max 300, Strix Halo (`1022:17f0`) | `ghcr.io/mitchins/frigate-xdna` | [below](#run-it) | [320](docs/YOLOV9-320-SCALING.md), [640](docs/YOLOV9-640-SCALING.md) |
+| XDNA1 | Ryzen 7040 / 8040, Phoenix / Hawk Point (`1022:1502`) | local build (CI-built, not published) | [XDNA1.md](docs/XDNA1.md) | [320](docs/YOLOV9-320-XDNA1.md), [640](docs/YOLOV9-640-XDNA1.md) |
+
+`tools/detect-npu.sh` tells you which row your host is. Side-by-side numbers:
+[SCALING-COMPARISON.md](docs/SCALING-COMPARISON.md). Both are tested with Frigate 0.18
+(XDNA2: 24 h soak; XDNA1: a 6 minute live run). Other chips are untested.
+Power draw has not been measured.
 
 ## Requirements
 
@@ -183,20 +192,26 @@ recovery, upgrades and several models see [docs/OPERATIONS.md](docs/OPERATIONS.m
 
 ## Which model?
 
-YOLOv9, measured on Strix Halo (median detector latency):
+YOLOv9, median detector latency and sustained detector requests/s (sequential, one fixed
+tensor). Frigate's default zmq timeout is 200 ms.
 
-| YOLOv9 | 320×320 | 640×640 | |
-|---|---:|---:|---|
-| T | 7.4 ms | fails validation | smallest |
-| S | 9.0 ms | 20.0 ms | fast |
-| M | 13.1 ms | 34.4 ms | |
-| **C** | **14.1 ms** | **35.2 ms** | **recommended** |
-| E | 69.4 ms | 224.8 ms | specialist use |
+| YOLOv9 | XDNA2 320 | XDNA2 640 | XDNA1 320 | XDNA1 640 | |
+|---|---:|---:|---:|---:|---|
+| T | 7.4 ms / 134 | fails validation | 34.7 ms / 28 | 87.5 ms / 11 | smallest |
+| S | 9.0 ms / 110 | 20.0 ms / 50 | 48.9 ms / 20 | 127.9 ms / 7.8 | fast; **XDNA1 pick** |
+| M | 13.1 ms / 75 | 34.4 ms / 29 | 86.4 ms / 12 | 250.0 ms / 4.0 | |
+| **C** | **14.1 ms / 71** | **35.2 ms / 28** | 104.5 ms / 9.5 | 308.1 ms / 3.2 | **XDNA2 pick** |
+| E | 69.4 ms / 14 | 224.8 ms / 4.4 | 236.9 ms / 4.2 | 696.7 ms / 1.4 | specialist use |
 
-**YOLOv9-C at 320 gives the best balance of quality and speed.**
-C at 640 sustains ~28 detector requests/s in our sequential test, so
-use it when your aggregate detection demand fits that budget. E works, but it's much slower. Details:
-[320](docs/YOLOV9-320-SCALING.md), [640](docs/YOLOV9-640-SCALING.md).
+- **XDNA2:** YOLOv9-C at 320 gives the best balance of quality and speed. C at 640 sustains
+  ~28 detector requests/s, so use it when your aggregate detection demand fits that budget.
+- **XDNA1:** S at 320 (or M at 320 if quality matters more). E at 320 and M, C and E at 640
+  exceed the 200 ms timeout; C at 320 fits but has little headroom.
+- E works on both, but it's much slower.
+
+Details: [XDNA2 320](docs/YOLOV9-320-SCALING.md) / [640](docs/YOLOV9-640-SCALING.md),
+[XDNA1 320](docs/YOLOV9-320-XDNA1.md) / [640](docs/YOLOV9-640-XDNA1.md),
+[side by side](docs/SCALING-COMPARISON.md).
 
 ## More
 
@@ -209,4 +224,6 @@ use it when your aggregate detection demand fits that budget. E works, but it's 
 
 Project source is MIT (`LICENSE`). The image also contains
 third-party and AMD binaries under their own terms. See
-`THIRD_PARTY_NOTICES.md` and `/opt/fxdna/legal` in the image.
+`THIRD_PARTY_NOTICES.md` and `/opt/fxdna/legal` in the image. The XDNA1
+backend contains files derived from mlir-aie (Apache-2.0 WITH LLVM-exception,
+`licenses/`); `THIRD_PARTY_NOTICES.md` lists them.

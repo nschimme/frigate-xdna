@@ -85,6 +85,15 @@ https://github.com/blakeblackshear/frigate/blob/v0.18.0-rc2/LICENSE
 
 MIT licence for copied Frigate source/tests; not a licence for AMD components or private model weights.
 
+## S9 — mlir-aie and llvm-aie (XDNA1 kernels and compiler)
+
+```
+https://github.com/Xilinx/mlir-aie
+https://github.com/Xilinx/llvm-aie
+```
+
+IRON API, the `whole_array` example and `aie_kernels` that `src/frigate_xdna/backends/xdna1/kernels` derives from, and the AIE2 compiler. Apache-2.0 WITH LLVM-exception; derived files are listed in `THIRD_PARTY_NOTICES.md`. Wheels are pinned in `packaging/xdna1/requirements-*.txt`.
+
 ## Local experimental evidence (supplied by the user)
 
 These paths are on the user's worker/host-backed data, not files inspected in this spec-writing environment. Task 01 must import the underlying exact manifests/reports before claiming reproduction:
