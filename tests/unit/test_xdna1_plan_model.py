@@ -765,5 +765,48 @@ class TestSliceBounds(unittest.TestCase):
                 plan_model.build(self._model(start, end, steps), 128)
 
 
+@unittest.skipUnless(HAVE_ONNX, "needs onnx")
+class TestArtifactBounds(unittest.TestCase):
+    def _plan_dict(self):
+        from frigate_xdna.backends.xdna1 import plan_io, plan_model
+
+        P = plan_model.build(_tiny_model(), 128)
+        return plan_io.runtime_plan(P, P.head_tensors)
+
+    def test_valid_plan_loads(self):
+        from frigate_xdna.backends.xdna1 import plan_io
+
+        P = plan_io.load_runtime_plan(self._plan_dict())
+        self.assertGreater(len(P.regions), 0)
+
+    def test_region_outside_the_arena_is_refused(self):
+        import json
+
+        from frigate_xdna.backends.xdna1 import plan_io
+
+        for field, value in (("base", 1 << 40), ("base", -1), ("pitch", 0)):
+            d = json.loads(json.dumps(self._plan_dict()))
+            name = next(iter(d["regions"]))
+            d["regions"][name][field] = value
+            with self.assertRaises(ValueError, msg=(field, value)):
+                plan_io.load_runtime_plan(d)
+
+    def test_too_many_members_are_refused(self):
+        import io
+        import tarfile
+        import tempfile
+
+        from frigate_xdna.backends.xdna1 import plan_io
+
+        path = os.path.join(tempfile.mkdtemp(), "m.rai")
+        with tarfile.open(path, "w") as tf:
+            for i in range(plan_io.MAX_MEMBERS + 2):
+                ti = tarfile.TarInfo(f"seg{i}_{i + 1}.bin")
+                ti.size = 1
+                tf.addfile(ti, io.BytesIO(b"x"))
+        with self.assertRaises(ValueError):
+            plan_io.read(path)
+
+
 if __name__ == "__main__":
     unittest.main()

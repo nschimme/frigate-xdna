@@ -273,6 +273,41 @@ class TestCompileSerialisation(unittest.TestCase):
         self.assertLessEqual(float(events[1][1]), float(events[2][1]))
 
 
+class TestConfigErrors(unittest.TestCase):
+    def test_unknown_backend_name_is_refused_not_silently_vendor(self):
+        from unittest import mock
+
+        from frigate_xdna import supervisor as sv
+        from frigate_xdna.config import load_config
+        from frigate_xdna.errors import FxdnaError
+
+        with mock.patch.dict(os.environ, {"FXDNA_BACKEND": "xdna"}):
+            with self.assertRaises(FxdnaError) as cm:
+                sv.Supervisor(load_config({}), data_dir=tempfile.mkdtemp())
+        self.assertEqual(cm.exception.error_code, "INVALID_CONFIG")
+
+    def test_bad_jobs_value_is_a_config_error(self):
+        from frigate_xdna.errors import FxdnaError
+
+        for bad in ("0", "-2", "many"):
+            with self.assertRaises(FxdnaError, msg=bad):
+                xdna1.Xdna1Config.from_env({"FXDNA_XDNA1_JOBS": bad})
+
+    def test_broken_toolchain_identity_is_a_structured_not_ready_error(self):
+        from frigate_xdna.errors import FxdnaError
+
+        tools = tempfile.mkdtemp()
+        with open(os.path.join(tools, "compile_model.py"), "w") as f:
+            f.write("import sys; print('not json'); sys.exit(0)\n")
+        cfg = xdna1.Xdna1Config(tools_dir=tools, python=sys.executable)
+        with self.assertRaises(FxdnaError) as cm:
+            cfg.identity()
+        self.assertEqual(cm.exception.error_code, "NOT_READY")
+        cfg2 = xdna1.Xdna1Config(tools_dir=tools, python="/nonexistent/python")
+        with self.assertRaises(FxdnaError):
+            cfg2.identity()
+
+
 if __name__ == "__main__":
     unittest.main()
 

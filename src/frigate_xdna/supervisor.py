@@ -115,6 +115,12 @@ class Supervisor:
         # otherwise probe the image layout. Keeps host tests fake without
         # extra configuration.
         self.backend = None
+        selected = os.environ.get("FXDNA_BACKEND", "")
+        if (compiler_backend_id is None and compiler_prefixes is None
+                and selected not in ("", "xdna1", "vendor")):
+            raise FxdnaError(INVALID_ARGS, "INVALID_CONFIG",
+                             f"FXDNA_BACKEND={selected!r} is not a backend "
+                             "(use 'xdna1', 'vendor' or leave it unset)")
         if compiler_backend_id == _xdna1.BACKEND_ID or (
                 compiler_backend_id is None and compiler_prefixes is None
                 and os.environ.get("FXDNA_BACKEND") == "xdna1"):

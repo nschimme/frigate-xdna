@@ -19,6 +19,8 @@ import numpy as np
 
 FORMAT = "xdna1-bf16-v1"
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_MEMBERS = 512  # manifest + xclbin + weights + head + one stream per segment
+MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 _SEG = re.compile(r"^seg(\d+)_(\d+)\.bin$")
 
 
@@ -119,6 +121,15 @@ def load_runtime_plan(d):
     for h in P.heads:
         if h not in slots:
             raise ValueError(f"head tensor {h} not in the plan")
+    for n, r in regions.items():
+        # the native passes address the arena with these: they must stay inside it
+        if (
+            r["base"] < 0
+            or r["pitch"] <= 0
+            or r["pix"] < 0
+            or r["base"] + r["pix"] * r["pitch"] > P.act_elems
+        ):
+            raise ValueError(f"region {n} lies outside the activation arena")
     for s in slots.values():
         if s.region not in regions:
             raise ValueError("slot region missing from the plan")
@@ -158,9 +169,13 @@ def pack(path, manifest, xclbin, streams, weights_u16, head_onnx):
 def read(path):
     """Read model.rai -> (manifest, {member name: bytes}); rejects bad members."""
     out = {}
+    total = 0
     with tarfile.open(path, "r") as tf:
         for ti in tf:
             name = ti.name
+            total += max(ti.size, 0)
+            if len(out) >= MAX_MEMBERS or total > MAX_TOTAL_BYTES:
+                raise ValueError("artifact has too many or too large members")
             ok = name in (
                 "manifest.json",
                 "model.xclbin",

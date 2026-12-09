@@ -20,6 +20,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from ..errors import INVALID_ARGS, NOT_READY, FxdnaError
+
 BACKEND_ID = "xdna1-bf16-v1"
 RECIPE_ID = "xdna1-bf16-v1"
 TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
@@ -51,6 +53,17 @@ def child_env_pythonpath() -> dict:
 _COMPILE_MODULE = "frigate_xdna.backends.xdna1.compile_model"
 
 
+def _jobs(raw) -> int:
+    try:
+        n = int(raw or 4)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise FxdnaError(INVALID_ARGS, "INVALID_CONFIG",
+                         f"FXDNA_XDNA1_JOBS must be a positive integer, got {raw!r}")
+    return n
+
+
 @dataclass
 class Xdna1Config:
     tools_dir: str
@@ -74,7 +87,7 @@ class Xdna1Config:
         return cls(
             tools_dir=tools,
             python=env.get("FXDNA_XDNA1_PYTHON") or sys.executable,
-            jobs=int(env.get("FXDNA_XDNA1_JOBS") or 4),
+            jobs=_jobs(env.get("FXDNA_XDNA1_JOBS")),
             lib_dirs=libs,
             xrt_root=env.get("FXDNA_XDNA1_XRT_ROOT") or "/usr",
         )
@@ -98,18 +111,26 @@ class Xdna1Config:
         Computed once by the toolchain interpreter.
         """
         if not self._identity:
-            r = subprocess.run(
-                [*self.compile_argv(), "--identity"],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                env=dict(os.environ, **child_env_pythonpath()),
-            )
-            if r.returncode != 0:
-                raise RuntimeError(
-                    f"xdna1 toolchain identity failed: {r.stderr[-300:]}"
+            try:
+                r = subprocess.run(
+                    [*self.compile_argv(), "--identity"],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=dict(os.environ, **child_env_pythonpath()),
                 )
-            ident = json.loads(r.stdout.strip().splitlines()[-1])
+                if r.returncode != 0:
+                    raise ValueError(r.stderr[-300:])
+                ident = json.loads(r.stdout.strip().splitlines()[-1])
+                for key in ("recipe_config_sha256", "payload_sha256"):
+                    ident[key]  # KeyError when the toolchain output is malformed
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError,
+                    IndexError) as e:
+                raise FxdnaError(
+                    NOT_READY, "NOT_READY",
+                    f"xdna1 toolchain unavailable (identity failed: "
+                    f"{type(e).__name__}: {str(e)[:300]}); check FXDNA_XDNA1_PYTHON",
+                ) from e
             self._identity = {
                 "recipe_id": RECIPE_ID,
                 "recipe_cfg": ident["recipe_config_sha256"],
