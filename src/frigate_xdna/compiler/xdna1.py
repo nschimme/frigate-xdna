@@ -135,6 +135,12 @@ class CompileResult:
     detail: str = ""
 
 
+# One compile tree at a time per process: each runs `jobs` parallel mlir-aie builds
+# (about 2 GiB RSS) and the disk preflight sizes a single tree, so a second job
+# waits (shown as PREPARING) instead of doubling the peak.
+_COMPILE_SLOT = threading.Semaphore(1)
+
+
 class Xdna1CompileJob:
     TERMINAL = (
         "PREPARED",
@@ -176,6 +182,11 @@ class Xdna1CompileJob:
         return self._phase if self.state == "COMPILING" else self.state
 
     def _run(self):
+        self._phase = "PREPARING"  # waiting for the compile slot looks like preparing
+        with _COMPILE_SLOT:
+            self._run_locked()
+
+    def _run_locked(self):
         os.makedirs(self._workdir, exist_ok=True)
         out = os.path.join(self._workdir, "model.rai")
         t0 = time.monotonic()

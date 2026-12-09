@@ -238,6 +238,41 @@ class TestSupervisorSelection(unittest.TestCase):
             sup.stop()
 
 
+class TestCompileSerialisation(unittest.TestCase):
+    def test_two_jobs_never_compile_at_the_same_time(self):
+        script = (
+            "import os, sys, time\n"
+            "src, work, out = sys.argv[1:4]\n"
+            "log = open(src).read().strip()\n"
+            "open(log, 'a').write('start %f\\n' % time.time())\n"
+            "time.sleep(0.6)\n"
+            "os.makedirs(work, exist_ok=True)\n"
+            "open(out, 'wb').write(b'x')\n"
+            "open(log, 'a').write('end %f\\n' % time.time())\n"
+            "print('{\"phase\": \"DONE\", \"source_sha256\": \"c\"}', flush=True)\n"
+        )
+        tools = tempfile.mkdtemp()
+        with open(os.path.join(tools, "compile_model.py"), "w") as f:
+            f.write(script)
+        work = tempfile.mkdtemp()
+        log = os.path.join(work, "log.txt")
+        cfg = xdna1.Xdna1Config(tools_dir=tools, python=sys.executable)
+        jobs = []
+        for i in range(2):
+            src = os.path.join(work, f"s{i}.onnx")
+            with open(src, "w") as f:
+                f.write(log)
+            jobs.append(xdna1.Xdna1CompileJob(
+                source_sha256="s" * 64, compile_key=str(i) * 64, source_path=src,
+                workdir=os.path.join(work, f"w{i}"), config=cfg, timeout_s=30.0))
+        for j in jobs:
+            j.poll(0.1)  # both start their threads
+        self.assertEqual([_drive(j) for j in jobs], ["PREPARED", "PREPARED"])
+        events = [ln.split() for ln in open(log).read().splitlines()]
+        self.assertEqual([e[0] for e in events], ["start", "end", "start", "end"])
+        self.assertLessEqual(float(events[1][1]), float(events[2][1]))
+
+
 if __name__ == "__main__":
     unittest.main()
 
