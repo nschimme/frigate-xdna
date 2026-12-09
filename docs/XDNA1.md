@@ -225,7 +225,8 @@ podman build -f packaging/xdna1/Containerfile.appliance -t xdna-appliance .
 # on another host; there is no authentication on the endpoint). FXDNA_OFFLINE=true is needed for
 # local:// refs (no Frigate+ download).
 podman run -d --name fxdna --device /dev/accel/accel0 --group-add keep-groups --ulimit memlock=-1 \
-  -e FXDNA_OFFLINE=true -v <data>:/data -v <models>:/models:ro -p 127.0.0.1:5555:5555 xdna-appliance
+  -e FXDNA_OFFLINE=true -v <data>:/data:U -v <models>:/models:ro -p 127.0.0.1:5555:5555 xdna-appliance
+# (:U lets the image's non-root user 10001 write the data volume under rootless podman)
 
 # prepare (compiles inside the image), activate (the worker LOAD), readiness gate
 podman exec fxdna fxdna prepare local://<model> --wait
@@ -234,6 +235,14 @@ podman exec fxdna fxdna health --ready          # exit 0 only while serving
 
 podman stop -t 60 fxdna                         # graceful; do not kill -9 a worker that holds the NPU
 ```
+
+Tested on an XDNA1 (Phoenix) host on 2026-12-08, as a smoke test: the flow above, as the non-root user,
+with an 18-class 320x320 YOLOv9 model: `prepare` (about 10 s), `activate`, `health --ready` = 0, then
+20 open-licence real images through the stock-style ZMQ client: 6/6 detections matched ONNX Runtime
+(the other 14 frames are zero in both), counters accepted 20 / success 20 / rejected 0 / timeouts 0,
+round trip p50 about 38 ms. An earlier run with synthetic images matched 18/18. This is not an
+accuracy, soak or benchmark result, not the production Plus model contract, and no kernel-log diff
+was available.
 
 Frigate can also upload the model over ZMQ (the handshake), which prepares and loads it without
 `prepare`/`activate`. Without the device node `serve` refuses to start (no fake readiness).
