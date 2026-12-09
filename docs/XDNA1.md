@@ -221,7 +221,12 @@ podman run --rm --device /dev/accel/accel0 --group-add keep-groups --ulimit meml
 Checked without a device: build-time wheel gate and import smoke test; in the image, `--identity`
 (same hashes as a toolchain venv outside it) and one compile of a synthetic 56-node YOLOv9-T-like
 graph (6.8 s); `serve` refuses to start without the device node (no fake readiness), and
-`health --ready` is non-zero. **Not run:** serving on the NPU, a worker LOAD, or a real model.
+`health --ready` is non-zero. **Serving on the NPU (one attempt series, 2026-12-08, Proxmox host, written approval):** the first
+LOAD failed with `INVALID_MODEL` before touching the device (two flat imports missed by the package
+move, fixed in `560fb80`); on the rebuilt image `prepare` (in-image compile, 18-class 320x320),
+`activate` (LOAD) and `health --ready` succeeded, and 20 Frigate-style requests over ZMQ with synthetic
+images matched the ONNX Runtime reference on 18/18 detections. This is a smoke test, not an accuracy,
+soak or benchmark result, and it did not use the production Plus model contract.
 `onnxruntime` and `numpy` are unpinned in the serving venv.
 
 ## Decode semantics across backends
