@@ -238,7 +238,7 @@ podman stop -t 60 fxdna                         # graceful; do not kill -9 a wor
 
 Tested on an XDNA1 (Phoenix) host on 2026-12-08, as a smoke test: the flow above, as the non-root user,
 with an 18-class 320x320 YOLOv9 model: `prepare` (about 10 s), `activate`, `health --ready` = 0, then
-20 open-licence real images through the stock-style ZMQ client: 6/6 detections matched ONNX Runtime
+20 open-licence real images through the Frigate-style test client (`tools/xdna1/frigate_client.py`, not stock Frigate): 6/6 detections matched ONNX Runtime
 (the other 14 frames are zero in both), counters accepted 20 / success 20 / rejected 0 / timeouts 0,
 round trip p50 about 38 ms. An earlier run with synthetic images matched 18/18. This is not an
 accuracy, soak or benchmark result, not the production Plus model contract, and no kernel-log diff
@@ -246,6 +246,15 @@ was available.
 
 Frigate can also upload the model over ZMQ (the handshake), which prepares and loads it without
 `prepare`/`activate`. Without the device node `serve` refuses to start (no fake readiness).
+
+### Known gaps of the appliance image
+
+* Stock Frigate v0.18.0 has not been run against the XDNA1 appliance (`make test-frigate-e2e` is not
+  implemented); the checks above use the Frigate-style test client.
+* The build installs `mlir_aie` and `llvm-aie` from upstream nightly wheel indexes. The versions are
+  pinned, but those indexes can drop old builds, so a later rebuild may fail to resolve them.
+* No kernel-log (amdxdna / IOMMU / MCE) review of the test runs was possible; the kernel log was not
+  readable to the test account.
 
 ## Decode semantics across backends
 
