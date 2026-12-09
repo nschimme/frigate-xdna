@@ -1,7 +1,9 @@
-# XDNA1 serving worker image: the installed frigate_xdna package, its worker
-# interpreter and the prebuilt libhostpass.so. No compiler at runtime.
-# The AIE compile toolchain (mlir_aie / llvm-aie) is deliberately NOT here: the
-# compiler and native-inference environments stay separate (AGENTS.md).
+# XDNA1 appliance image: the installed frigate_xdna service, a worker venv
+# (serving, pyxrt) and a separate compile venv (mlir_aie / llvm-aie, versions
+# audited in THIRD_PARTY_NOTICES.md). The two environments stay separate
+# (AGENTS.md); the prebuilt libhostpass.so means no C compiler at runtime.
+# Run with the NPU: podman run --device /dev/accel/accel0 --group-add keep-groups
+#   --ulimit memlock=-1 -v <data>:/data -v <models>:/models:ro xdna-worker
 # Build from the repository root:
 #   podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .
 FROM docker.io/library/ubuntu:26.04 AS build
@@ -42,6 +44,15 @@ RUN apt-get update \
 # --system-site-packages: pyxrt comes from python3-xrt.
 RUN python3 -m venv --system-site-packages /opt/fxdna/venv
 COPY --from=build /wheels /tmp/wheels
+# Compile venv: toolchain only; frigate_xdna is installed (no deps) because the
+# compile child runs `python -m frigate_xdna.backends.xdna1.compile_model`.
+RUN python3 -m venv /opt/fxdna/compile-venv \
+ && /opt/fxdna/compile-venv/bin/pip install --no-cache-dir \
+      "mlir_aie==1.4.6.dev116+g0b57a9b" "llvm-aie==22.0.0.2026120415+f09f544d" \
+      -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/latest-wheels-5 \
+      -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly \
+ && /opt/fxdna/compile-venv/bin/pip install --no-cache-dir numpy onnx==1.23.0 \
+ && /opt/fxdna/compile-venv/bin/pip install --no-cache-dir --no-deps /tmp/wheels/*.whl
 RUN /opt/fxdna/venv/bin/pip install --no-cache-dir /tmp/wheels/*.whl \
       numpy onnxruntime onnx==1.23.0 pyzmq==27.2.0 \
  && rm -rf /tmp/wheels \
@@ -61,7 +72,12 @@ launcher = os.path.join(hostpass._here, "fxdna-worker-xdna1")
 assert os.access(launcher, os.X_OK), launcher
 print("worker image smoke ok:", so)
 PY
-ENV FXDNA_BACKEND=xdna1
+# The compile venv resolves the planner without the worker's packages.
+RUN /opt/fxdna/compile-venv/bin/python -c "import aie, onnx, frigate_xdna.backends.xdna1.compile_model" \
+ && ! /opt/fxdna/compile-venv/bin/python -c "import onnxruntime" 2>/dev/null
+ENV FXDNA_BACKEND=xdna1 FXDNA_XDNA1_PYTHON=/opt/fxdna/compile-venv/bin/python \
+    FXDNA_DATA_DIR=/data FXDNA_MODEL_DIR=/models FXDNA_ENDPOINT=tcp://0.0.0.0:5555
 WORKDIR /opt/detector
 COPY packaging/xdna1/check_env.sh packaging/xdna1/check_env.sh
-CMD ["packaging/xdna1/check_env.sh"]
+# Default: serve. One-off device check: `... xdna-worker packaging/xdna1/check_env.sh`.
+CMD ["/opt/fxdna/venv/bin/python", "-m", "frigate_xdna", "serve"]

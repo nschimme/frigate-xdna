@@ -201,16 +201,28 @@ The scripts read `MODELS` (`/models`), `IMAGES` (`/images`), `WORK` (`/work`), `
 images are any COCO-style `*.jpg`; `e2e_bench.sh` also needs a frame with a person
 (`BENCH_IMAGE`). Hardware-free tests run on the host with `make test`.
 
-## Worker image (unpublished build target)
+## Appliance image (local build target)
 
-`packaging/xdna1/Containerfile.worker` builds the serving side only: a builder stage compiles
+`packaging/xdna1/Containerfile.worker` builds the whole XDNA1 service. A builder stage compiles
 `libhostpass.so` (`make build-hostpass`), builds the wheel and **fails unless it contains the C
-source, sigtables, kernel source, `libhostpass.so` and an executable launcher**; the runtime stage
-has no compiler, installs the wheel into a `--system-site-packages` venv (pyxrt comes from
-`python3-xrt`), writes `python.path` next to the installed launcher, and smoke-tests the worker
-import, the packaged library and the launcher (no device). The AIE compile toolchain is not in this
-image. Built locally only (`podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .`).
-`onnxruntime` and `numpy` are unpinned there.
+source, sigtables, kernel source, `libhostpass.so` and an executable launcher**. The runtime stage
+has no C compiler and two separate venvs: `/opt/fxdna/venv` (serving: numpy, onnxruntime, pyzmq,
+`--system-site-packages` for pyxrt from `python3-xrt`; `python.path` is written next to the
+launcher) and `/opt/fxdna/compile-venv` (mlir_aie and llvm-aie at the versions in
+`THIRD_PARTY_NOTICES.md`, onnx, numpy, and `frigate_xdna` installed without deps; no onnxruntime).
+`FXDNA_XDNA1_PYTHON` points at the compile venv. The default command is `serve`:
+
+```bash
+podman build -f packaging/xdna1/Containerfile.worker -t xdna-worker .
+podman run --rm --device /dev/accel/accel0 --group-add keep-groups --ulimit memlock=-1 \
+  -v <data>:/data -v <models>:/models:ro -p 5555:5555 xdna-worker
+```
+
+Checked without a device: build-time wheel gate and import smoke test; in the image, `--identity`
+(same hashes as a toolchain venv outside it) and one compile of a synthetic 56-node YOLOv9-T-like
+graph (6.8 s); `serve` refuses to start without the device node (no fake readiness), and
+`health --ready` is non-zero. **Not run:** serving on the NPU, a worker LOAD, or a real model.
+`onnxruntime` and `numpy` are unpinned in the serving venv.
 
 ## Decode semantics across backends
 
