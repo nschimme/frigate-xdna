@@ -160,9 +160,10 @@ class NpuPipeline:
         wait_timeout_ms=5000,
         m=plan_model.DEFAULT_TILE_M,
     ):
-        import make_artifact
         import onnx
         from onnx import shape_inference, utils
+
+        from . import make_artifact
 
         model = shape_inference.infer_shapes(onnx.load(model_path))
         P = plan_model.build(model, m)
@@ -196,7 +197,7 @@ class NpuPipeline:
     @classmethod
     def from_artifact(cls, path, wait_timeout_ms=5000):
         """Load a model.rai of the XDNA1 backend (see plan_io)."""
-        import plan_io
+        from . import plan_io
 
         manifest, mem = plan_io.read(path)
         P = plan_io.load_runtime_plan(manifest["plan"])
