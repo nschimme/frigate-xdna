@@ -253,8 +253,9 @@ Frigate can also upload the model over ZMQ (the handshake), which prepares and l
   implemented); the checks above use the Frigate-style test client.
 * The build installs `mlir_aie` and `llvm-aie` from upstream nightly wheel indexes. The versions are
   pinned, but those indexes can drop old builds, so a later rebuild may fail to resolve them.
-* No kernel-log (amdxdna / IOMMU / MCE) review of the test runs was possible; the kernel log was not
-  readable to the test account.
+* The kernel log was not readable to the account that ran the tests. The host's owner checked it
+  afterwards (`journalctl -k -b --since "2026-12-08 18:00"`, covering all three NPU runs) and found no
+  amdxdna, IOMMU or MCE messages; that check was by hand, not captured as evidence.
 
 ## Decode semantics across backends
 
