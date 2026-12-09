@@ -184,6 +184,20 @@ NPU_OPS = {
 }
 
 
+def _slice_bounds(n, init):
+    """Constant (start, end) of a one-axis channel Slice with step 1; anything
+    else is refused rather than planned with guessed offsets."""
+    for i in (1, 2):
+        if n.input[i] not in init or len(init[n.input[i]]) != 1:
+            raise PlanError(
+                f"Slice {n.name}: starts/ends must be constant single values"
+            )
+    if len(n.input) >= 5 and n.input[4]:
+        if n.input[4] not in init or [int(v) for v in init[n.input[4]]] != [1]:
+            raise PlanError(f"Slice {n.name}: only step 1 is supported")
+    return int(init[n.input[1]][0]), int(init[n.input[2]][0])
+
+
 def _attr(n, name, default=None):
     for a in n.attribute:
         if a.name == name:
@@ -308,6 +322,8 @@ def validate(model, nodes, init, shapes):
             )
         ):
             raise PlanError(f"{t} {name}: only the channel axis is supported")
+        elif t == "Slice":
+            _slice_bounds(n, init)
     return inp_name, dims[2]
 
 
@@ -468,9 +484,18 @@ def build(model, m=DEFAULT_TILE_M):
             eff_inputs[n.output[0]] = c_ins
         elif t in ("Slice", "Split"):
             if t == "Slice":
-                parts = [
-                    (n.output[0], int(init[n.input[1]][0]), int(init[n.input[2]][0]))
-                ]
+                s0, e0 = _slice_bounds(n, init)
+                dim = slots[n.input[0]].C
+                # ONNX semantics: negative bounds count from the end, oversize
+                # bounds (INT64_MAX = "to the end") clamp to the channel count.
+                s0 = min(max(s0 + dim if s0 < 0 else s0, 0), dim)
+                e0 = min(max(e0 + dim if e0 < 0 else e0, 0), dim)
+                if not 0 <= s0 < e0 <= dim:
+                    raise PlanError(
+                        f"Slice {n.name}: empty or inverted channel range "
+                        f"[{s0}:{e0}] of {dim} channels"
+                    )
+                parts = [(n.output[0], s0, e0)]
             else:
                 sizes = [int(v) for v in init[n.input[1]]]
                 acc = 0
