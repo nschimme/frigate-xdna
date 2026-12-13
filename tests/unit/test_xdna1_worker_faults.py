@@ -120,5 +120,24 @@ class TestWorkerFaultClassification(unittest.TestCase):
         self.assertEqual(result["rc"], 0)
 
 
+@unittest.skipIf(
+    w.npu_pipeline is None, f"worker runtime unavailable: {w._IMPORT_ERROR}"
+)
+class TestFailedRunIsNotRestarted(unittest.TestCase):
+    def test_a_failed_run_is_a_device_fault_for_every_segment(self):
+        bad, other = mock.Mock(), mock.Mock()
+        bad.start.side_effect = RuntimeError("submit failed")
+        pipe = w.npu_pipeline.NpuPipeline.__new__(w.npu_pipeline.NpuPipeline)
+        pipe.runs = {(0, 1): bad, (1, 2): other}
+        for seg in ((0, 1), (0, 1), (1, 2)):
+            with self.assertRaises(w.npu_pipeline.NpuTimeout):
+                pipe._dispatch(seg)
+        with self.assertRaises(w.npu_pipeline.NpuTimeout):
+            pipe._run_steps(None, None)
+        with self.assertRaises(w.npu_pipeline.NpuTimeout):
+            pipe._run_compiled(None)
+        self.assertEqual(bad.start.call_count, 1)
+        other.start.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

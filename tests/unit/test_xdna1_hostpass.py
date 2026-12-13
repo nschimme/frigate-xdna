@@ -206,34 +206,75 @@ class TestNativeDflAndOps(unittest.TestCase):
         return P, scales
 
     def test_planes_img_chw_checked_valid_and_nonfinite(self):
-        from frigate_xdna.backends.xdna1 import hostpass, plan_model
+        from types import SimpleNamespace
+
+        from frigate_xdna.backends.xdna1 import hostpass, plan
 
         P, _ = self._dummy_plan_for_heads(320, 18)
         hp_img = next(
             st[1]
             for st in P.steps
-            if st[0] == "host" and st[1].kind == "planes_img"
+            if st[0] == "host" and st[1].kind in ("planes_img", "im2col_img")
         )
-        a1 = np.zeros(P.act_elems, np.uint16)
-        a2 = np.zeros(P.act_elems, np.uint16)
-        hp1 = hostpass.HostPasses(P, a1)
-        hp2 = hostpass.HostPasses(P, a2)
+        self.assertEqual(hp_img.kind, "im2col_img")
         rng = np.random.default_rng(123)
-        img = rng.uniform(0.0, 1.0, (3, 320, 320)).astype(np.float32)
-        hp1.run(hp_img, img_chw=img)
-        hp2.run_planes_img_chw_checked(hp_img, img)
-        np.testing.assert_array_equal(a1, a2)
+        img_rand = rng.uniform(0.0, 1.0, (3, 320, 320)).astype(np.float32)
+        yy, xx = np.meshgrid(np.arange(320), np.arange(320), indexing="ij")
+        chk = ((yy + xx) & 1).astype(np.float32)
+        img_chk = np.broadcast_to(chk, (3, 320, 320)).copy()
+        for img in (
+            img_rand,
+            np.zeros((3, 320, 320), np.float32),
+            np.ones((3, 320, 320), np.float32),
+            img_chk,
+        ):
+            a1 = np.zeros(P.act_elems, np.uint16)
+            a2 = np.zeros(P.act_elems, np.uint16)
+            a3 = np.zeros(P.act_elems, np.uint16)
+            hp1 = hostpass.HostPasses(P, a1)
+            hp2 = hostpass.HostPasses(P, a2)
+            hp3 = hostpass.HostPasses(P, a3)
+            hp1.run(hp_img, img_chw=img)
+            hp2.run_planes_img_chw_checked(hp_img, img)
+            hp3.run(hp_img, img_hwc=np.ascontiguousarray(img.transpose(1, 2, 0)))
+            np.testing.assert_array_equal(a1, a2)
+            np.testing.assert_array_equal(a1, a3)
 
-        bad_nan = img.copy()
+        bad_nan = img_rand.copy()
         bad_nan[2, 319, 319] = np.nan
         with self.assertRaises(ValueError):
             hp2.run_planes_img_chw_checked(hp_img, bad_nan)
 
-        bad_inf = img.copy()
-        bad_inf[1, 0, 5] = -np.inf
+        bad_ninf = img_rand.copy()
+        bad_ninf[1, 0, 5] = -np.inf
         with self.assertRaises(ValueError):
-            hp2.run_planes_img_chw_checked(hp_img, bad_inf)
-        _ = plan_model
+            hp2.run_planes_img_chw_checked(hp_img, bad_ninf)
+
+        bad_pinf = img_rand.copy()
+        bad_pinf[0, 160, 160] = np.inf
+        with self.assertRaises(ValueError):
+            hp2.run_planes_img_chw_checked(hp_img, bad_pinf)
+
+        # Also exercise planes_img checked path directly.
+        pl = plan.plane_pix(32, P.m)
+        hp_pl = SimpleNamespace(
+            kind="planes_img",
+            src="images",
+            dst="c0",
+            info={"E": 0, "O": pl * 32, "pitch": 32, "pix": pl, "level": 32},
+        )
+        b1 = np.zeros(2 * pl * 32, np.uint16)
+        b2 = np.zeros(2 * pl * 32, np.uint16)
+        hb1 = hostpass.HostPasses(P, b1)
+        hb2 = hostpass.HostPasses(P, b2)
+        sm = rng.uniform(0.0, 1.0, (3, 32, 32)).astype(np.float32)
+        hb1.run(hp_pl, img_chw=sm)
+        hb2.run_planes_img_chw_checked(hp_pl, sm)
+        np.testing.assert_array_equal(b1, b2)
+        sm_bad = sm.copy()
+        sm_bad[1, 15, 7] = np.nan
+        with self.assertRaises(ValueError):
+            hb2.run_planes_img_chw_checked(hp_pl, sm_bad)
 
     def test_native_dfl_decode_matches_reference_at_320_and_640(self):
         from frigate_xdna.backends.xdna1 import hostpass, plan, plan_exec
@@ -286,11 +327,17 @@ class TestNativeDflAndOps(unittest.TestCase):
                         np.arange(s.level), np.arange(s.level), indexing="ij"
                     )
                     pix = (g["O"] + yy * g["Wp"] + xx).reshape(-1)
-                    view = a16[r["base"] : r["base"] + r["pix"] * r["pitch"]].reshape(
-                        r["pix"], r["pitch"]
+                    nc = len(s.li) // 32
+                    pad_c = np.zeros((s.level * s.level, len(s.li)), np.float32)
+                    pad_c[:, : s.C] = arr.reshape(-1, s.C)
+                    c_start = r["base"] + (s.c0 // 32) * r["pix"] * 32
+                    view = a16[c_start : c_start + nc * r["pix"] * 32].reshape(
+                        nc, r["pix"], 32
                     )
-                    bits = plan.bf16_bits(arr.reshape(-1, s.C))
-                    view[pix, s.c0 : s.c0 + s.C] = bits
+                    bits = plan.bf16_bits(
+                        pad_c.reshape(s.level * s.level, nc, 32).transpose(1, 0, 2)
+                    )
+                    view[:, pix, :] = bits
                 box_maps.append(bm.transpose(2, 0, 1)[None])
                 cls_maps.append(cm.transpose(2, 0, 1)[None])
 
@@ -307,10 +354,10 @@ class TestNativeDflAndOps(unittest.TestCase):
             for i, lvl in enumerate(scales):
                 s = P.slots[f"h_{i}_cls"]
                 r = P.regions[s.region]
-                view = a16[r["base"] : r["base"] + r["pix"] * r["pitch"]].reshape(
-                    r["pix"], r["pitch"]
+                c_start = r["base"] + (s.c0 // 32) * r["pix"] * 32
+                a16[c_start : c_start + len(s.li) * r["pix"]] = plan.bf16_bits(
+                    np.float32(-6.0)
                 )
-                view[:, s.c0 : s.c0 + s.C] = plan.bf16_bits(np.float32(-6.0))
             zero_det = hpx.decode_dfl_heads(score_thr=0.25, nms_iou=0.45, max_det=20)
             self.assertFalse(zero_det.any())
 
@@ -318,18 +365,22 @@ class TestNativeDflAndOps(unittest.TestCase):
             s0_c = P.slots["h_0_cls"]
             r0_c = P.regions[s0_c.region]
             g0 = plan.geo(s0_c.level, "shr")
-            saved = a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0]
-            a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0] = 0x7FC0
+            cls_off = r0_c["base"] + (s0_c.c0 // 32) * r0_c["pix"] * 32 + g0["O"] * 32
+            saved = a16[cls_off]
+            a16[cls_off] = 0x7FC0
             with self.assertRaises(hostpass.NonFiniteOutput):
                 hpx.decode_dfl_heads()
-            a16[r0_c["base"] + g0["O"] * r0_c["pitch"] + s0_c.c0] = saved
+            a16[cls_off] = saved
 
             s0_b = P.slots["h_0_box"]
             r0_b = P.regions[s0_b.region]
-            a16[r0_b["base"] + g0["O"] * r0_b["pitch"] + s0_b.c0 + 5] = 0x7F80
+            box_off = (
+                r0_b["base"] + (s0_b.c0 // 32) * r0_b["pix"] * 32 + g0["O"] * 32 + 5
+            )
+            a16[box_off] = 0x7F80
             with self.assertRaises(hostpass.NonFiniteOutput):
                 hpx.decode_dfl_heads()
-            a16[r0_b["base"] + g0["O"] * r0_b["pitch"] + s0_b.c0 + 5] = 0
+            a16[box_off] = 0
 
             # reg_max outside 1..64 would overflow the C stack buffer: refused
             for bad in (0, 65):

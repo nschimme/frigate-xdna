@@ -7,6 +7,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 typedef uint16_t u16;
 static inline float bf2f(u16 v) {
@@ -26,43 +29,106 @@ static inline int is_nonfinite_f32(float f) {
     memcpy(&u, &f, 4);
     return (u & 0x7f800000u) == 0x7f800000u;
 }
+#if defined(__AVX2__)
+static inline __m256 bf16x8_to_f32x8(__m128i v) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(v), 16));
+}
+static inline __m128i f32x8_to_bf16x8(__m256 f) {
+    __m256i u = _mm256_castps_si256(f);
+    __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    __m256i rounded = _mm256_add_epi32(_mm256_add_epi32(u, _mm256_set1_epi32(0x7fff)), lsb);
+    __m256i hi = _mm256_srli_epi32(rounded, 16);
+    return _mm_packus_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
+}
+#endif
 
-/* a stored map: data pixel (y, x) at element base + (o + y*wp + x)*pitch + c0, w stored channels */
+/* a stored NC32HW map: [c_chunk][pixel][32]; pixel (y, x) of chunk cb starts at
+ * base + ((c0 / 32 + cb) * pix + o + y * wp + x) * 32, with w stored channels */
 typedef struct {
-    long base, pitch, c0, o;
+    long base, pix, c0, o;
     int lvl, wp, w;
 } Map;
-#define PIX(m, y, x) ((m).base + ((m).o + (long)(y) * (m).wp + (x)) * (m).pitch + (m).c0)
+#define PIX32(m, cb, y, x) \
+    ((m).base + (((m).c0 / 32 + (long)(cb)) * (m).pix + (m).o + (long)(y) * (m).wp + (x)) * 32)
+#define PIXCH(m, ch, y, x) (PIX32(m, (ch) >> 5, y, x) + ((ch) & 31))
 
-/* Parity planes of the stride-2 convs: E row k = padded row 2k+1 (= data row 2k),
- * O' row k = padded row 2k (= data row 2k-1), k = 1..H_even/2; plane pixel x+1
- * (one zero pad column each side, never written), plane pitch w, wpin = H_even + 2.
+/* Parity planes of the stride-2 convs: [c_chunk][pixel][32] for both E and O'.
+ * E row k = padded row 2k+1 (= data row 2k), O' row k = padded row 2k (= data row 2k-1),
+ * k = 1..H_even/2; plane pixel x+1 (one zero pad column each side), wpin = H_even + 2.
  * Supports odd s.lvl == H_even - 1 (pixels >= s.lvl are written as 0).
  * avg: planes of the 2x2 average pool of the source (last row/col zero). */
-void hp_planes(u16 *a, Map s, long E, long O, int wpin, int avg) {
+void hp_planes(u16 *a, Map s, long E, long O, long plane_pix, int wpin, int avg) {
     int H_even = wpin - 2;
     int H = s.lvl;
-    int w = s.w;
-    for (int part = 0; part < 2; part++) {
-        for (int k = part; k < H_even / 2 + part; k++) {
-            int y = part == 0 ? 2 * k : 2 * k - 1;
-            long dst = (part == 0 ? E : O) + (long)k * wpin * w;
-            for (int x = 0; x < H_even; x++) {
-                u16 *d = a + dst + (long)(x + 1) * w;
-                if (y >= H || x >= H) {
-                    memset(d, 0, (size_t)w * 2);
-                } else if (!avg) {
-                    memcpy(d, a + PIX(s, y, x), (size_t)w * 2);
-                } else if (y >= H - 1 || x >= H - 1) {
-                    memset(d, 0, (size_t)w * 2);
-                } else {
-                    const u16 *p00 = a + PIX(s, y, x);
-                    const u16 *p10 = a + PIX(s, y + 1, x);
-                    const u16 *p01 = a + PIX(s, y, x + 1);
-                    const u16 *p11 = a + PIX(s, y + 1, x + 1);
-                    for (int c = 0; c < w; c++) {
-                        float sum = ((bf2f(p00[c]) + bf2f(p10[c])) + bf2f(p01[c])) + bf2f(p11[c]);
-                        d[c] = f2bf(sum * 0.25f);
+    int nc = (s.w + 31) / 32;
+    for (int cb = 0; cb < nc; cb++) {
+        int rem = s.w - cb * 32;
+        int cw = rem < 32 ? rem : 32;
+        long e_cb = E + (long)cb * plane_pix * 32;
+        long o_cb = O + (long)cb * plane_pix * 32;
+        for (int part = 0; part < 2; part++) {
+            long base_p = part == 0 ? e_cb : o_cb;
+            for (int k = part; k < H_even / 2 + part; k++) {
+                int y = part == 0 ? 2 * k : 2 * k - 1;
+                long dst = base_p + (long)k * wpin * 32;
+                if (!avg && y < H && cw == 32 && H == H_even) {
+                    memcpy(a + dst + 32, a + PIX32(s, cb, y, 0), (size_t)H * 64);
+                    continue;
+                }
+                if (avg && y >= H - 1 && cw == 32) {
+                    memset(a + dst + 32, 0, (size_t)H_even * 64);
+                    continue;
+                }
+                if (avg && y < H - 1 && cw == 32) {
+                    const u16 *src_r0 = a + PIX32(s, cb, y, 0);
+                    const u16 *src_r1 = a + PIX32(s, cb, y + 1, 0);
+                    u16 *dst_r = a + dst + 32;
+                    int x_lim = H - 1;
+                    for (int x = 0; x < x_lim; x++) {
+                        const u16 *p00 = src_r0 + (long)x * 32;
+                        const u16 *p10 = src_r1 + (long)x * 32;
+                        const u16 *p01 = p00 + 32;
+                        const u16 *p11 = p10 + 32;
+                        u16 *d = dst_r + (long)x * 32;
+#if defined(__AVX2__)
+                        const __m256 q = _mm256_set1_ps(0.25f);
+                        for (int c = 0; c < 32; c += 8) {
+                            __m256 f00 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p00 + c)));
+                            __m256 f10 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p10 + c)));
+                            __m256 f01 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + c)));
+                            __m256 f11 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + c)));
+                            __m256 s0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00, f10), f01), f11);
+                            _mm_storeu_si128((__m128i *)(d + c), f32x8_to_bf16x8(_mm256_mul_ps(s0, q)));
+                        }
+#else
+                        for (int c = 0; c < 32; c++) {
+                            float sum = ((bf2f(p00[c]) + bf2f(p10[c])) + bf2f(p01[c])) + bf2f(p11[c]);
+                            d[c] = f2bf(sum * 0.25f);
+                        }
+#endif
+                    }
+                    if (H_even > x_lim) {
+                        memset(dst_r + (long)x_lim * 32, 0, (size_t)(H_even - x_lim) * 64);
+                    }
+                    continue;
+                }
+                for (int x = 0; x < H_even; x++) {
+                    u16 *d = a + dst + (long)(x + 1) * 32;
+                    if (y >= H || x >= H) {
+                        memset(d, 0, (size_t)cw * 2);
+                    } else if (!avg) {
+                        memcpy(d, a + PIX32(s, cb, y, x), (size_t)cw * 2);
+                    } else if (y >= H - 1 || x >= H - 1) {
+                        memset(d, 0, (size_t)cw * 2);
+                    } else {
+                        const u16 *p00 = a + PIX32(s, cb, y, x);
+                        const u16 *p10 = a + PIX32(s, cb, y + 1, x);
+                        const u16 *p01 = a + PIX32(s, cb, y, x + 1);
+                        const u16 *p11 = a + PIX32(s, cb, y + 1, x + 1);
+                        for (int c = 0; c < cw; c++) {
+                            float sum = ((bf2f(p00[c]) + bf2f(p10[c])) + bf2f(p01[c])) + bf2f(p11[c]);
+                            d[c] = f2bf(sum * 0.25f);
+                        }
                     }
                 }
             }
@@ -127,17 +193,313 @@ int hp_planes_img_chw_checked(u16 *a, const float *img, int H, long E, long O, i
     return bad ? -1 : 0;
 }
 
-/* destination channel i takes source stored channel cmap[i] (-1: zero) */
-static inline void store_px(u16 *a, Map d, int y, int x, const u16 *src, const int *cmap) {
-    u16 *p = a + PIX(d, y, x);
-    for (int i = 0; i < d.w; i++) {
-        p[i] = cmap[i] >= 0 ? src[cmap[i]] : 0;
+/* layer 0 RGB 3x3 stride-2 pad-1 im2col directly into a 'shr' region (pitch 32) */
+void hp_im2col_img(u16 *a, const float *img, int H, long base, long o, int wp, int pitch) {
+    int Ho = H / 2;
+    for (int oy = 0; oy < Ho; oy++) {
+        for (int ox = 0; ox < Ho; ox++) {
+            u16 *d = a + base + (o + (long)oy * wp + ox) * pitch;
+            int k = 0;
+            for (int dy = 0; dy < 3; dy++) {
+                int iy = 2 * oy + dy - 1;
+                for (int dx = 0; dx < 3; dx++) {
+                    int ix = 2 * ox + dx - 1;
+                    if (iy >= 0 && iy < H && ix >= 0 && ix < H) {
+                        const float *p = img + ((long)iy * H + ix) * 3;
+                        d[k] = f2bf(p[0]);
+                        d[k + 1] = f2bf(p[1]);
+                        d[k + 2] = f2bf(p[2]);
+                    } else {
+                        d[k] = 0;
+                        d[k + 1] = 0;
+                        d[k + 2] = 0;
+                    }
+                    k += 3;
+                }
+            }
+            for (int z = 27; z < pitch; z++) {
+                d[z] = 0;
+            }
+        }
     }
+}
+
+static int convert_plane_row_f32_bf16(
+    const float *src, int n, u16 *dst, int check_nan
+) {
+    int x = 0;
+    int bad = 0;
+#if defined(__AVX2__)
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i nonfin = _mm256_setzero_si256();
+    for (; x + 8 <= n; x += 8) {
+        __m256 v = _mm256_loadu_ps(src + x);
+        if (check_nan) {
+            __m256i masked = _mm256_and_si256(_mm256_castps_si256(v), exp_mask);
+            nonfin = _mm256_or_si256(nonfin, _mm256_cmpeq_epi32(masked, exp_mask));
+        }
+        _mm_storeu_si128((__m128i *)(dst + x), f32x8_to_bf16x8(v));
+    }
+    if (check_nan && !_mm256_testz_si256(nonfin, nonfin)) {
+        bad = 1;
+    }
+#endif
+    for (; x < n; x++) {
+        float v = src[x];
+        if (check_nan) {
+            bad |= is_nonfinite_f32(v);
+        }
+        dst[x] = f2bf(v);
+    }
+    return bad;
+}
+
+static int convert_rgb_row(
+    const float *r_p, const float *g_p, const float *b_p, int H, int iy,
+    u16 *r_dst, u16 *g_dst, u16 *b_dst, int check_nan
+) {
+    long off = (long)iy * H;
+    int bad = convert_plane_row_f32_bf16(r_p + off, H, r_dst, check_nan);
+    bad |= convert_plane_row_f32_bf16(g_p + off, H, g_dst, check_nan);
+    bad |= convert_plane_row_f32_bf16(b_p + off, H, b_dst, check_nan);
+    return bad;
+}
+
+static int im2col_img_chw_pack(
+    u16 *a, const float *img, int H, long base, long o, int wp, int pitch, int check_nan
+) {
+    int Ho = H / 2;
+    long n = (long)H * H;
+    const float *r_p = img;
+    const float *g_p = img + n;
+    const float *b_p = img + 2 * n;
+    if (Ho == 0) {
+        return 0;
+    }
+    u16 stack_rows[10 * 1024];
+    u16 *row_mem = H <= 1024 ? stack_rows : (u16 *)malloc((size_t)(10 * (size_t)H) * sizeof(u16));
+    if (!row_mem) {
+        return -2;
+    }
+    u16 *zero_row = row_mem;
+    memset(zero_row, 0, (size_t)H * sizeof(u16));
+    u16 *rbuf[3] = {row_mem + H, row_mem + 2 * H, row_mem + 3 * H};
+    u16 *gbuf[3] = {row_mem + 4 * H, row_mem + 5 * H, row_mem + 6 * H};
+    u16 *bbuf[3] = {row_mem + 7 * H, row_mem + 8 * H, row_mem + 9 * H};
+
+    int bad = 0;
+    if (H >= 2) {
+        bad |= convert_rgb_row(r_p, g_p, b_p, H, 0, rbuf[0], gbuf[0], bbuf[0], check_nan);
+        bad |= convert_rgb_row(r_p, g_p, b_p, H, 1, rbuf[1], gbuf[1], bbuf[1], check_nan);
+    } else {
+        bad |= convert_rgb_row(r_p, g_p, b_p, H, 0, rbuf[0], gbuf[0], bbuf[0], check_nan);
+    }
+
+    for (int oy = 0; oy < Ho; oy++) {
+        u16 *d_row = a + base + (o + (long)oy * wp) * pitch;
+        const u16 *r0, *r1, *r2, *g0, *g1, *g2, *b0, *b1, *b2;
+        if (oy == 0) {
+            r0 = g0 = b0 = zero_row;
+            r1 = rbuf[0]; g1 = gbuf[0]; b1 = bbuf[0];
+            r2 = rbuf[1]; g2 = gbuf[1]; b2 = bbuf[1];
+        } else {
+            int cur = 2 * oy - 1;
+            int s0 = cur % 3;
+            int s1 = (cur + 1) % 3;
+            int s2 = (cur + 2) % 3;
+            bad |= convert_rgb_row(r_p, g_p, b_p, H, cur + 1, rbuf[s1], gbuf[s1], bbuf[s1], check_nan);
+            bad |= convert_rgb_row(r_p, g_p, b_p, H, cur + 2, rbuf[s2], gbuf[s2], bbuf[s2], check_nan);
+            r0 = rbuf[s0]; g0 = gbuf[s0]; b0 = bbuf[s0];
+            r1 = rbuf[s1]; g1 = gbuf[s1]; b1 = bbuf[s1];
+            r2 = rbuf[s2]; g2 = gbuf[s2]; b2 = bbuf[s2];
+        }
+        /* ox == 0: left border ix == -1 is 0. */
+        {
+            u16 *d = d_row;
+            d[0] = 0; d[1] = 0; d[2] = 0;
+            d[3] = r0[0]; d[4] = g0[0]; d[5] = b0[0];
+            d[6] = r0[1]; d[7] = g0[1]; d[8] = b0[1];
+            d[9] = 0; d[10] = 0; d[11] = 0;
+            d[12] = r1[0]; d[13] = g1[0]; d[14] = b1[0];
+            d[15] = r1[1]; d[16] = g1[1]; d[17] = b1[1];
+            d[18] = 0; d[19] = 0; d[20] = 0;
+            d[21] = r2[0]; d[22] = g2[0]; d[23] = b2[0];
+            d[24] = r2[1]; d[25] = g2[1]; d[26] = b2[1];
+            for (int z = 27; z < pitch; z++) {
+                d[z] = 0;
+            }
+        }
+        for (int ox = 1; ox < Ho; ox++) {
+            int ix = 2 * ox - 1;
+            u16 *d = d_row + (long)ox * pitch;
+            d[0] = r0[ix];     d[1] = g0[ix];     d[2] = b0[ix];
+            d[3] = r0[ix + 1]; d[4] = g0[ix + 1]; d[5] = b0[ix + 1];
+            d[6] = r0[ix + 2]; d[7] = g0[ix + 2]; d[8] = b0[ix + 2];
+            d[9] = r1[ix];     d[10] = g1[ix];    d[11] = b1[ix];
+            d[12] = r1[ix + 1]; d[13] = g1[ix + 1]; d[14] = b1[ix + 1];
+            d[15] = r1[ix + 2]; d[16] = g1[ix + 2]; d[17] = b1[ix + 2];
+            d[18] = r2[ix];    d[19] = g2[ix];    d[20] = b2[ix];
+            d[21] = r2[ix + 1]; d[22] = g2[ix + 1]; d[23] = b2[ix + 1];
+            d[24] = r2[ix + 2]; d[25] = g2[ix + 2]; d[26] = b2[ix + 2];
+            for (int z = 27; z < pitch; z++) {
+                d[z] = 0;
+            }
+        }
+    }
+    if (check_nan && (H & 1)) {
+        bad |= convert_rgb_row(r_p, g_p, b_p, H, H - 1, rbuf[0], gbuf[0], bbuf[0], 1);
+    }
+    if (row_mem != stack_rows) {
+        free(row_mem);
+    }
+    return bad ? -1 : 0;
+}
+
+int hp_im2col_img_chw(u16 *a, const float *img, int H, long base, long o, int wp, int pitch) {
+    return im2col_img_chw_pack(a, img, H, base, o, wp, pitch, 0);
+}
+
+int hp_im2col_img_chw_checked(u16 *a, const float *img, int H, long base, long o, int wp, int pitch) {
+    if (H < 2) {
+        long total = 3L * H * H;
+        for (long i = 0; i < total; i++) {
+            if (is_nonfinite_f32(img[i])) {
+                return -1;
+            }
+        }
+    }
+    return im2col_img_chw_pack(a, img, H, base, o, wp, pitch, 1);
+}
+
+/* dst channel i takes source stored channel cmap[i] (-1: zero) */
+static inline void store_px(u16 *a, Map d, int y, int x, const u16 *src, const int *cmap) {
+    for (int i = 0; i < d.w; i++) {
+        a[PIXCH(d, i, y, x)] = cmap[i] >= 0 ? src[cmap[i]] : 0;
+    }
+}
+
+/* dst channel i takes src channel i for every i */
+static inline int identity_cmap(const int *cmap, int w) {
+    for (int i = 0; i < w; i++) {
+        if (cmap[i] != i) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* In NC32HW, slot elements span contiguous [c0/32 .. (c0+w+31)/32) chunks; two
+ * maps are non-interfering whenever their element ranges are disjoint. */
+static inline int map_copy_safe(Map s, Map d, int w) {
+    long nc = (w + 31) / 32;
+    long slo = s.base + (s.c0 / 32) * s.pix * 32;
+    long shi = slo + nc * s.pix * 32;
+    long dlo = d.base + (d.c0 / 32) * d.pix * 32;
+    long dhi = dlo + nc * d.pix * 32;
+    return shi <= dlo || dhi <= slo;
+}
+
+/* one pass may copy per-chunk 32-bf16 vectors directly when w is a multiple of 32,
+ * channel offsets are 32-aligned, cmap is identity, and maps are disjoint. */
+static inline int copy_fast(Map s, Map d, const int *cmap) {
+    return d.w > 0 && (d.w & 31) == 0 && (s.c0 & 31) == 0 && (d.c0 & 31) == 0
+        && identity_cmap(cmap, d.w) && map_copy_safe(s, d, d.w);
 }
 
 /* generalized separable max-pool (5x5 s1 p2 or 3x3 s2 p1; -inf outside). */
 int hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int stride, int pad) {
     int Ls = s.lvl, Ld = d.lvl, w = s.w;
+    int fast = copy_fast(s, d, cmap);
+    if (fast) {
+        int nc = d.w / 32; /* the width copy_fast checked */
+        for (int cb = 0; cb < nc; cb++) {
+            for (int y = 0; y < Ls; y++) {
+                for (int ox = 0; ox < Ld; ox++) {
+                    float *t = tmp + ((long)y * Ld + ox) * 32;
+                    int xc = ox * stride - pad;
+                    int x0 = xc < 0 ? 0 : xc;
+                    int x1 = xc + k - 1 >= Ls ? Ls - 1 : xc + k - 1;
+                    const u16 *p = a + PIX32(s, cb, y, x0);
+#if defined(__AVX2__)
+                    for (int c = 0; c < 32; c += 8) {
+                        _mm256_storeu_ps(t + c, bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p + c))));
+                    }
+                    for (int xx = x0 + 1; xx <= x1; xx++) {
+                        p = a + PIX32(s, cb, y, xx);
+                        for (int c = 0; c < 32; c += 8) {
+                            __m256 v = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p + c)));
+                            __m256 cur = _mm256_loadu_ps(t + c);
+                            __m256 gt = _mm256_cmp_ps(v, cur, _CMP_GT_OQ);
+                            _mm256_storeu_ps(t + c, _mm256_blendv_ps(cur, v, gt));
+                        }
+                    }
+#else
+                    for (int c = 0; c < 32; c++) {
+                        t[c] = bf2f(p[c]);
+                    }
+                    for (int xx = x0 + 1; xx <= x1; xx++) {
+                        p = a + PIX32(s, cb, y, xx);
+                        for (int c = 0; c < 32; c++) {
+                            float v = bf2f(p[c]);
+                            if (v > t[c]) {
+                                t[c] = v;
+                            }
+                        }
+                    }
+#endif
+                }
+            }
+            for (int oy = 0; oy < Ld; oy++) {
+                int yc = oy * stride - pad;
+                int y0 = yc < 0 ? 0 : yc;
+                int y1 = yc + k - 1 >= Ls ? Ls - 1 : yc + k - 1;
+                for (int ox = 0; ox < Ld; ox++) {
+                    const float *t = tmp + ((long)y0 * Ld + ox) * 32;
+                    u16 *dst = a + PIX32(d, cb, oy, ox);
+#if defined(__AVX2__)
+                    __m256 m0 = _mm256_loadu_ps(t);
+                    __m256 m1 = _mm256_loadu_ps(t + 8);
+                    __m256 m2 = _mm256_loadu_ps(t + 16);
+                    __m256 m3 = _mm256_loadu_ps(t + 24);
+                    for (int yy = y0 + 1; yy <= y1; yy++) {
+                        t = tmp + ((long)yy * Ld + ox) * 32;
+                        __m256 v0 = _mm256_loadu_ps(t);
+                        __m256 v1 = _mm256_loadu_ps(t + 8);
+                        __m256 v2 = _mm256_loadu_ps(t + 16);
+                        __m256 v3 = _mm256_loadu_ps(t + 24);
+                        m0 = _mm256_blendv_ps(m0, v0, _mm256_cmp_ps(v0, m0, _CMP_GT_OQ));
+                        m1 = _mm256_blendv_ps(m1, v1, _mm256_cmp_ps(v1, m1, _CMP_GT_OQ));
+                        m2 = _mm256_blendv_ps(m2, v2, _mm256_cmp_ps(v2, m2, _CMP_GT_OQ));
+                        m3 = _mm256_blendv_ps(m3, v3, _mm256_cmp_ps(v3, m3, _CMP_GT_OQ));
+                    }
+                    _mm_storeu_si128((__m128i *)(dst + 0), f32x8_to_bf16x8(m0));
+                    _mm_storeu_si128((__m128i *)(dst + 8), f32x8_to_bf16x8(m1));
+                    _mm_storeu_si128((__m128i *)(dst + 16), f32x8_to_bf16x8(m2));
+                    _mm_storeu_si128((__m128i *)(dst + 24), f32x8_to_bf16x8(m3));
+#else
+                    float m32[32];
+                    u16 res32[32];
+                    for (int c = 0; c < 32; c++) {
+                        m32[c] = t[c];
+                    }
+                    for (int yy = y0 + 1; yy <= y1; yy++) {
+                        t = tmp + ((long)yy * Ld + ox) * 32;
+                        for (int c = 0; c < 32; c++) {
+                            if (t[c] > m32[c]) {
+                                m32[c] = t[c];
+                            }
+                        }
+                    }
+                    for (int c = 0; c < 32; c++) {
+                        res32[c] = f2bf(m32[c]);
+                    }
+                    memcpy(dst, res32, 64);
+#endif
+                }
+            }
+        }
+        return 0;
+    }
     u16 stack_res[2048];
     float stack_m[2048];
     u16 *res = w <= 2048 ? stack_res : (u16 *)malloc((size_t)w * sizeof(u16));
@@ -155,14 +517,12 @@ int hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int str
             int xc = ox * stride - pad;
             int x0 = xc < 0 ? 0 : xc;
             int x1 = xc + k - 1 >= Ls ? Ls - 1 : xc + k - 1;
-            const u16 *p = a + PIX(s, y, x0);
             for (int c = 0; c < w; c++) {
-                t[c] = bf2f(p[c]);
+                t[c] = bf2f(a[PIXCH(s, c, y, x0)]);
             }
             for (int xx = x0 + 1; xx <= x1; xx++) {
-                p = a + PIX(s, y, xx);
                 for (int c = 0; c < w; c++) {
-                    float v = bf2f(p[c]);
+                    float v = bf2f(a[PIXCH(s, c, y, xx)]);
                     if (v > t[c]) {
                         t[c] = v;
                     }
@@ -205,6 +565,38 @@ int hp_maxpool(u16 *a, Map s, Map d, const int *cmap, float *tmp, int k, int str
 /* standalone 2x2 stride-1 average pool (ADown); d.lvl == s.lvl - 1 */
 int hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
     int Ld = d.lvl, w = s.w;
+    int fast = copy_fast(s, d, cmap);
+    if (fast) {
+        int nc = d.w / 32; /* the width copy_fast checked */
+        for (int cb = 0; cb < nc; cb++) {
+            for (int y = 0; y < Ld; y++) {
+                for (int x = 0; x < Ld; x++) {
+                    const u16 *p00 = a + PIX32(s, cb, y, x);
+                    const u16 *p10 = a + PIX32(s, cb, y + 1, x);
+                    const u16 *p01 = a + PIX32(s, cb, y, x + 1);
+                    const u16 *p11 = a + PIX32(s, cb, y + 1, x + 1);
+                    u16 *dst = a + PIX32(d, cb, y, x);
+#if defined(__AVX2__)
+                    const __m256 q = _mm256_set1_ps(0.25f);
+                    for (int c = 0; c < 32; c += 8) {
+                        __m256 f00 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p00 + c)));
+                        __m256 f10 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p10 + c)));
+                        __m256 f01 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + c)));
+                        __m256 f11 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + c)));
+                        __m256 s0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00, f10), f01), f11);
+                        _mm_storeu_si128((__m128i *)(dst + c), f32x8_to_bf16x8(_mm256_mul_ps(s0, q)));
+                    }
+#else
+                    for (int c = 0; c < 32; c++) {
+                        float sum = ((bf2f(p00[c]) + bf2f(p10[c])) + bf2f(p01[c])) + bf2f(p11[c]);
+                        dst[c] = f2bf(sum * 0.25f);
+                    }
+#endif
+                }
+            }
+        }
+        return 0;
+    }
     u16 stack_res[2048];
     u16 *res = w <= 2048 ? stack_res : (u16 *)malloc((size_t)w * sizeof(u16));
     if (!res) {
@@ -212,12 +604,12 @@ int hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
     }
     for (int y = 0; y < Ld; y++) {
         for (int x = 0; x < Ld; x++) {
-            const u16 *p00 = a + PIX(s, y, x);
-            const u16 *p10 = a + PIX(s, y + 1, x);
-            const u16 *p01 = a + PIX(s, y, x + 1);
-            const u16 *p11 = a + PIX(s, y + 1, x + 1);
             for (int c = 0; c < w; c++) {
-                float sum = ((bf2f(p00[c]) + bf2f(p10[c])) + bf2f(p01[c])) + bf2f(p11[c]);
+                float p00 = bf2f(a[PIXCH(s, c, y, x)]);
+                float p10 = bf2f(a[PIXCH(s, c, y + 1, x)]);
+                float p01 = bf2f(a[PIXCH(s, c, y, x + 1)]);
+                float p11 = bf2f(a[PIXCH(s, c, y + 1, x + 1)]);
+                float sum = ((p00 + p10) + p01) + p11;
                 res[c] = f2bf(sum * 0.25f);
             }
             store_px(a, d, y, x, res, cmap);
@@ -230,32 +622,60 @@ int hp_avgpool(u16 *a, Map s, Map d, const int *cmap) {
 }
 
 /* nearest integer-factor resize */
-void hp_resize(u16 *a, Map s, Map d, const int *cmap, int scale) {
+int hp_resize(u16 *a, Map s, Map d, const int *cmap, int scale) {
+    int fast = copy_fast(s, d, cmap);
+    if (fast) {
+        int nc = d.w / 32;
+        for (int cb = 0; cb < nc; cb++) {
+            for (int y = 0; y < d.lvl; y++) {
+                for (int x = 0; x < d.lvl; x++) {
+                    memcpy(a + PIX32(d, cb, y, x), a + PIX32(s, cb, y / scale, x / scale), 64);
+                }
+            }
+        }
+        return 0;
+    }
+    u16 stack_res[2048];
+    u16 *res = d.w <= 2048 ? stack_res : (u16 *)malloc((size_t)d.w * sizeof(u16));
+    if (!res) {
+        return -2;
+    }
     for (int y = 0; y < d.lvl; y++) {
         for (int x = 0; x < d.lvl; x++) {
-            store_px(a, d, y, x, a + PIX(s, y / scale, x / scale), cmap);
+            int sy = y / scale, sx = x / scale;
+            for (int i = 0; i < d.w; i++) {
+                int ch = cmap[i];
+                res[i] = ch >= 0 ? a[PIXCH(s, ch, sy, sx)] : 0;
+            }
+            for (int i = 0; i < d.w; i++) {
+                a[PIXCH(d, i, y, x)] = res[i];
+            }
         }
     }
+    if (res != stack_res) {
+        free(res);
+    }
+    return 0;
 }
 
 /* slot copy */
-void hp_copy(u16 *a, Map s, Map d, const int *cmap) {
-    for (int y = 0; y < d.lvl; y++) {
-        for (int x = 0; x < d.lvl; x++) {
-            store_px(a, d, y, x, a + PIX(s, y, x), cmap);
-        }
-    }
+int hp_copy(u16 *a, Map s, Map d, const int *cmap) {
+    return hp_resize(a, s, d, cmap, 1);
 }
 
-/* head readback: stored map -> NCHW float32, out[c][y][x] = stored channel lmap[c] */
+/* head readback: stored NC32HW map -> NCHW float32, out[c][y][x] = stored channel lmap[c] */
 void hp_unpack(const u16 *a, Map s, const int *lmap, int C, float *out) {
     long n = (long)s.lvl * s.lvl;
     for (int y = 0; y < s.lvl; y++) {
         for (int x = 0; x < s.lvl; x++) {
-            const u16 *p = a + PIX(s, y, x);
             long q = (long)y * s.lvl + x;
+            long pix_off = (s.o + (long)y * s.wp + x) * 32;
+            const u16 *base = a + s.base + (s.c0 / 32) * s.pix * 32 + pix_off;
             for (int c = 0; c < C; c++) {
-                out[c * n + q] = lmap[c] >= 0 ? bf2f(p[lmap[c]]) : 0.0f;
+                int si = lmap[c];
+                out[c * n + q] = si >= 0
+                    ? bf2f(base[(long)(si >> 5) * s.pix * 32 + (si & 31)])
+                    : 0.0f;
             }
         }
     }
@@ -323,6 +743,15 @@ int hp_decode_dfl_heads(
         return -2;
     }
     int anchor_idx = 0;
+    long stack_off[1024];
+    size_t need_off = (size_t)num_classes + (size_t)box_ch;
+    long *scale_off = need_off <= 1024 ? stack_off : (long *)malloc(need_off * sizeof(long));
+    if (!scale_off) {
+        free(cands);
+        return -2;
+    }
+    long *cls_off = scale_off;
+    long *box_off = scale_off + num_classes;
     for (int s = 0; s < n_scales; s++) {
         Map bm = box_maps[s];
         Map cm = cls_maps[s];
@@ -330,40 +759,57 @@ int hp_decode_dfl_heads(
         const int *clm = cls_lmaps + (long)s * num_classes;
         double stride = (double)strides[s];
         int L = cm.lvl;
+        long cs_c = cm.pix * 32;
+        long cs_b = bm.pix * 32;
+        for (int c = 0; c < num_classes; c++) {
+            int si = clm[c];
+            cls_off[c] = (long)(si >> 5) * cs_c + (si & 31);
+        }
+        for (int i = 0; i < box_ch; i++) {
+            int si = blm[i];
+            box_off[i] = (long)(si >> 5) * cs_b + (si & 31);
+        }
+        const u16 *c_base = a + cm.base + (cm.c0 / 32) * cs_c;
+        const u16 *b_base = a + bm.base + (bm.c0 / 32) * cs_b;
         for (int y = 0; y < L; y++) {
+            long row_c = (cm.o + (long)y * cm.wp) * 32;
+            long row_b = (bm.o + (long)y * bm.wp) * 32;
             for (int x = 0; x < L; x++) {
-                const u16 *pc = a + PIX(cm, y, x);
-                const u16 *pb = a + PIX(bm, y, x);
+                const u16 *pc = c_base + row_c + (long)x * 32;
+                const u16 *pb = b_base + row_b + (long)x * 32;
                 int nonfin = 0;
-                double best_logit = -1e30;
+                float best_logit = -1e30f;
                 int best_cls = 0;
                 for (int c = 0; c < num_classes; c++) {
-                    u16 bits = pc[clm[c]];
+                    u16 bits = pc[cls_off[c]];
                     nonfin |= ((bits & 0x7f80u) == 0x7f80u);
-                    double v = (double)bf2f(bits);
+                    float v = bf2f(bits);
                     if (c == 0 || v > best_logit) {
                         best_logit = v;
                         best_cls = c;
                     }
                 }
                 for (int i = 0; i < box_ch; i++) {
-                    u16 bits = pb[blm[i]];
+                    u16 bits = pb[box_off[i]];
                     nonfin |= ((bits & 0x7f80u) == 0x7f80u);
                 }
                 if (nonfin) {
+                    if (scale_off != stack_off) {
+                        free(scale_off);
+                    }
                     free(cands);
                     return -1;
                 }
-                if (best_logit > logit_thr) {
-                    double score = 1.0 / (1.0 + exp(-best_logit));
+                if ((double)best_logit > logit_thr) {
+                    double score = 1.0 / (1.0 + exp(-(double)best_logit));
                     if (score > thr_d) {
                         double dist[4];
                         for (int k = 0; k < 4; k++) {
-                            const int *klm = blm + k * reg_max;
+                            const long *koff = box_off + k * reg_max;
                             double vals[64];
                             double mx = -1e30;
                             for (int j = 0; j < reg_max; j++) {
-                                double v = (double)bf2f(pb[klm[j]]);
+                                double v = (double)bf2f(pb[koff[j]]);
                                 vals[j] = v;
                                 if (v > mx) {
                                     mx = v;
@@ -381,6 +827,9 @@ int hp_decode_dfl_heads(
                             cap *= 2;
                             DetCand *nc = (DetCand *)realloc(cands, cap * sizeof(DetCand));
                             if (!nc) {
+                                if (scale_off != stack_off) {
+                                    free(scale_off);
+                                }
                                 free(cands);
                                 return -2;
                             }
@@ -399,6 +848,9 @@ int hp_decode_dfl_heads(
                 anchor_idx++;
             }
         }
+    }
+    if (scale_off != stack_off) {
+        free(scale_off);
     }
     (void)total_anchors;
     if (n_cand > 1) {
