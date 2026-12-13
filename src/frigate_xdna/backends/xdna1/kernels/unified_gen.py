@@ -35,7 +35,6 @@ import argparse
 from pathlib import Path
 
 import aie.iron as iron
-import aie.iron.kernels as kernels
 import numpy as np
 from aie.extras import types as T
 from aie.extras.dialects import arith
@@ -648,8 +647,6 @@ def unified(
     n: CompileTime[int],
     n_aie_cols: CompileTime[int],
     a_shims: CompileTime[int] = 4,
-    emulate_bf16_mmul_with_bfp16: CompileTime[bool] = False,
-    use_chess: CompileTime[bool] = False,
 ):
     """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p').
 
@@ -672,24 +669,13 @@ def unified(
     a_elems0 = int(np.prod(np_ndarray_type_get_shape(A)))
     w_elems = int(np.prod(np_ndarray_type_get_shape(W)))
     act_elems = int(np.prod(np_ndarray_type_get_shape(ACT)))
-    matmul_meta = kernels.mm(
-        dim_m=m,
-        dim_k=k,
-        dim_n=n,
-        input_dtype=dtype_in,
-        output_dtype=np.float32,
-        b_col_maj=False,
-        c_col_maj=False,
-        use_chess=use_chess,
-        emulate_bf16_mmul_with_bfp16=emulate_bf16_mmul_with_bfp16,
-        vectorized=True,
-    )
+    from aie.iron.kernels.linalg import mm_stream_dims
     strip = plan_mod.strip_pixels(m)
     mm_dx, mm_dx2, mm_dx3, epi, copy_hdr = _make_kernels(
         m, k, n, strip, dtype_in, dtype_out
     )
-    r, s, t = matmul_meta.mac_dims
-    dims = matmul_meta.stream_dims
+    r, s, t = plan_mod.MMUL
+    dims = mm_stream_dims(m, k, n, plan_mod.MMUL)
     assert m % r == 0 and k % s == 0 and n % t == 0
     assert iron.get_current_device() is not None
     for sp in specs:
@@ -821,7 +807,7 @@ def main():
             SystemExit("use the bench scripts")
         ),
         device=lambda o: from_name(
-            o.dev, n_cols=o.n_aie_cols if o.dev == "npu" else None
+            o.dev, n_cols=o.n_aie_cols if o.dev in ("npu", "npu2") else None
         ),
     )
 

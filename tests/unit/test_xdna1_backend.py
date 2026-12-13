@@ -81,7 +81,8 @@ class TestXdna1Backend(unittest.TestCase):
                 "FXDNA_XDNA1_PYTHON": "/p/python",
                 "FXDNA_XDNA1_JOBS": "2",
                 "FXDNA_XDNA1_LIBS": "/a:/b",
-            }
+            },
+            sys_root=tempfile.mkdtemp(),  # no NPU visible, whatever the host has
         )
         self.assertEqual(
             (cfg.tools_dir, cfg.python, cfg.jobs, cfg.lib_dirs),
@@ -147,7 +148,18 @@ class TestRuntimeReport(unittest.TestCase):
 
 
 class TestSupervisorSelection(unittest.TestCase):
+    def setUp(self):
+        # These build a real Supervisor: pin the target so the host's NPU (and a
+        # developer's own setting) cannot change the outcome.
+        from unittest import mock
+
+        patch = mock.patch.dict(os.environ, {"FXDNA_XDNA1_TARGET": "npu"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_env_selects_the_backend_and_its_cache_identity(self):
+        from unittest import mock
+
         from frigate_xdna.config import load_config
         from frigate_xdna.supervisor import Supervisor
 
@@ -170,12 +182,14 @@ class TestSupervisorSelection(unittest.TestCase):
                     sup._worker_bin, os.path.join(tools, "fxdna-worker-xdna1")
                 )
                 self.assertEqual(sup._identity()["recipe_cfg"], "a" * 64)
-                job = sup._make_backend_job(
-                    source_sha256="s" * 64,
-                    compile_key="k" * 64,
-                    source_path=__file__,
-                    job_uuid="u",
-                )
+                # the key check has its own test (test_xdna1_review_fixes)
+                with mock.patch.object(sup, "_check_compile_key"):
+                    job = sup._make_backend_job(
+                        source_sha256="s" * 64,
+                        compile_key="k" * 64,
+                        source_path=__file__,
+                        job_uuid="u",
+                    )
                 self.assertIsInstance(job, xdna1.Xdna1CompileJob)
             finally:
                 sup.stop()

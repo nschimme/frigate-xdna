@@ -20,12 +20,23 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from ..config import DEFAULT_DEVICE
 from ..errors import INVALID_ARGS, NOT_READY, FxdnaError
+from ..observability.host_info import npu_pci_id
 
 BACKEND_ID = "xdna1-bf16-v1"
 RECIPE_ID = "xdna1-bf16-v1"
 TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
 ARTIFACT_COMPAT_ID = "xdna1-artifact-v2"
+# mlir-aie device name -> (target profile, artifact compat id). Both are hashed into the
+# compile key, so the two generations never share a cached artifact.
+TARGETS = {
+    "npu": (TARGET_PROFILE, ARTIFACT_COMPAT_ID),
+    "npu2": ("xdna2-aie2p-npu2-4col", "xdna2-artifact-v2"),
+}
+PCI_XDNA1 = "1022:1502"
+PCI_XDNA2 = "1022:17f0"
+TARGET_ENV = "FXDNA_XDNA1_TARGET"
 UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # printed by compile_model.py
 _PKG = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "backends", "xdna1"))
@@ -64,6 +75,26 @@ def _jobs(raw) -> int:
     return n
 
 
+def detect_target(env, sys_root: str = "/sys") -> str:
+    """mlir-aie device to build for. FXDNA_XDNA1_TARGET wins; otherwise the PCI id of
+    the NPU decides. XDNA2 has to be asked for: its build has never run on hardware.
+    No visible NPU (offline compile, tests) builds for XDNA1."""
+    wanted = env.get(TARGET_ENV)
+    if wanted:
+        if wanted not in TARGETS:
+            raise FxdnaError(INVALID_ARGS, "INVALID_CONFIG",
+                             f"{TARGET_ENV} must be 'npu' or 'npu2', got {wanted!r}")
+        return wanted
+    device = os.path.basename((env.get("FXDNA_DEVICE") or "").strip() or DEFAULT_DEVICE)
+    pci = npu_pci_id(sys_root, device)
+    if pci in (None, PCI_XDNA1):
+        return "npu"
+    hint = (f"XDNA2 support is experimental and has never run on hardware; set "
+            f"{TARGET_ENV}=npu2 to try it") if pci == PCI_XDNA2 else \
+        "this backend supports AMD XDNA1 (and, experimentally, XDNA2)"
+    raise FxdnaError(NOT_READY, "NOT_READY", f"NPU {pci}: {hint}")
+
+
 @dataclass
 class Xdna1Config:
     tools_dir: str
@@ -71,10 +102,11 @@ class Xdna1Config:
     jobs: int = 4
     lib_dirs: tuple = ("/usr/lib/x86_64-linux-gnu",)
     xrt_root: str = "/usr"
+    target: str = "npu"  # key of TARGETS
     _identity: dict = field(default_factory=dict, repr=False)
 
     @classmethod
-    def from_env(cls, env=None) -> Xdna1Config:
+    def from_env(cls, env=None, sys_root: str = "/sys") -> Xdna1Config:
         env = os.environ if env is None else env
         tools = env.get("FXDNA_XDNA1_TOOLS") or _PKG
         libs = tuple(
@@ -90,7 +122,12 @@ class Xdna1Config:
             jobs=_jobs(env.get("FXDNA_XDNA1_JOBS")),
             lib_dirs=libs,
             xrt_root=env.get("FXDNA_XDNA1_XRT_ROOT") or "/usr",
+            target=detect_target(env, sys_root),
         )
+
+    @property
+    def target_profile(self) -> str:
+        return TARGETS[self.target][0]
 
     @property
     def worker_bin(self) -> str:
@@ -135,8 +172,8 @@ class Xdna1Config:
                 "recipe_id": RECIPE_ID,
                 "recipe_cfg": ident["recipe_config_sha256"],
                 "payload": ident["payload_sha256"],
-                "target": TARGET_PROFILE,
-                "compat": ARTIFACT_COMPAT_ID,
+                "target": self.target_profile,
+                "compat": TARGETS[self.target][1],
             }
         return dict(self._identity)
 
@@ -217,6 +254,7 @@ class Xdna1CompileJob:
             os.path.join(self._workdir, "build"),
             out,
             str(self._cfg.jobs),
+            self._cfg.target,
         ]
         env = {
             "PATH": os.path.dirname(self._cfg.python) + ":/usr/bin:/bin",

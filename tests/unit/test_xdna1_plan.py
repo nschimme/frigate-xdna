@@ -1,3 +1,5 @@
+import os
+import re
 import unittest
 
 import numpy as np
@@ -193,6 +195,20 @@ class TestColumnSchedules(unittest.TestCase):
         np.testing.assert_array_equal(
             bits, plan.bf16_bits(floats.astype(np.float32)).reshape(bits.shape)
         )
+
+
+class TestKernelTileShape(unittest.TestCase):
+    def test_the_dma_reorders_use_the_shape_the_kernels_are_written_for(self):
+        kernels = os.path.join(os.path.dirname(plan.__file__), "kernels")
+        with open(os.path.join(kernels, "aie", "mm_dx_bf16.cc")) as f:
+            src = f.read()
+        shape = tuple(int(re.search(rf"unsigned {v} = (\d+);", src)[1]) for v in "rst")
+        self.assertEqual(shape, plan.MMUL)
+        with open(os.path.join(kernels, "unified_gen.py")) as f:
+            gen = f.read()
+        self.assertIn("mm_stream_dims(m, k, n, plan_mod.MMUL)", gen)
+        # mlir-aie's own default differs per device (4x8x8 on AIE2P)
+        self.assertNotIn(".stream_dims", gen)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@ Streams are built `jobs` at a time into private work dirs; every build must emit
 identical xclbin (the design depends only on the plan), otherwise the compile fails.
 
 usage: python -m frigate_xdna.backends.xdna1.compile_model
-       SOURCE.onnx WORKDIR OUT.rai [JOBS]
+       SOURCE.onnx WORKDIR OUT.rai [JOBS [DEVICE]]
+DEVICE is npu (XDNA1, the default) or npu2 (XDNA2, experimental: it compiles but has
+never run on hardware).
 Prints one JSON line per phase to stdout (the job manager reads them).
 """
 
@@ -60,7 +62,7 @@ def say(phase, **kw):
     print(json.dumps(dict(phase=phase, t=round(time.time(), 1), **kw)), flush=True)
 
 
-def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
+def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M, dev="npu"):
     a, b = seg
     d = os.path.join(workdir, f"seg{a}_{b}")
     os.makedirs(d, exist_ok=True)
@@ -70,7 +72,7 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
         "-m",
         "frigate_xdna.backends.xdna1.kernels.unified_gen",
         "--dev",
-        "npu",
+        dev,
         "--layers",
         args["layers"],
         "--a-elems",
@@ -108,7 +110,9 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
     return seg, xb, ib
 
 
-def main(src, workdir, out, jobs=4):
+def main(src, workdir, out, jobs=4, dev="npu"):
+    if dev not in ("npu", "npu2"):
+        raise SystemExit(f"DEVICE must be npu or npu2, got {dev!r}")
     os.makedirs(workdir, exist_ok=True)
     t0 = time.time()
     m = plan_model.DEFAULT_TILE_M
@@ -131,7 +135,7 @@ def main(src, workdir, out, jobs=4):
     streams, xclbins = {}, {}
     with cf.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as ex:
         for seg, xb, ib in ex.map(
-            lambda s: build_stream(args, s, workdir, m), P.segments
+            lambda s: build_stream(args, s, workdir, m, dev), P.segments
         ):
             streams[seg], xclbins[seg] = ib, xb
             say("STREAM", segment=list(seg))
@@ -176,4 +180,5 @@ if __name__ == "__main__":
         sys.argv[2],
         sys.argv[3],
         int(sys.argv[4]) if len(sys.argv) > 4 else 4,
+        *sys.argv[5:6],
     )
