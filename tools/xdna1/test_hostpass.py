@@ -33,10 +33,12 @@ bad = 0
 def region(t):
     s = P.slots[t]
     r = P.regions[s.region]
-    return r["base"], r["pix"] * r["pitch"]
+    return r["base"] + (s.c0 // 32) * r["pix"] * 32, len(s.li) * r["pix"]
 
 
 def dst_ranges(hp):
+    if hp.kind == "im2col_img":
+        return [(hp.info["base"], hp.info["pix"] * hp.info["pitch"])]
     if hp.kind.startswith("planes"):
         ch = 32 if hp.kind == "planes_img" else len(P.slots[hp.src].li)
         n = hp.info["pix"] * ch
@@ -46,7 +48,7 @@ def dst_ranges(hp):
 
 for hp in [st[1] for st in P.steps if st[0] == "host"]:
     img = rng.standard_normal((sz, sz, 3)).astype(np.float32)
-    n_src = 0 if hp.kind == "planes_img" else region(hp.src)[1]
+    n_src = 0 if hp.kind in ("planes_img", "im2col_img") else region(hp.src)[1]
     src = (
         plan.bf16(rng.standard_normal(n_src).astype(np.float32) * 3) if n_src else None
     )
@@ -57,7 +59,10 @@ for hp in [st[1] for st in P.steps if st[0] == "host"]:
         off, n = region(hp.src)
         ex.arena[off : off + n] = src
         a16[off : off + n] = plan.bf16_bits(src)
-    if hp.kind == "planes_img":
+    if hp.kind == "im2col_img":
+        ex.img = img
+        ex.im2col_img(hp)
+    elif hp.kind == "planes_img":
         ex.img = img
         ex.planes_img(hp)
     elif hp.kind.startswith("planes"):
@@ -96,3 +101,4 @@ for t in [layer.out_tensor for layer in P.layers if layer.spec.mode == 0]:
     bad += not ok
     print("unpack", t[-34:], "ok" if ok else "MISMATCH")
 print("RESULT:", "PASS" if not bad else f"{bad} FAILED")
+sys.exit(int(bool(bad)))

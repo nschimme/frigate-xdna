@@ -96,6 +96,9 @@ class NpuPipeline:
             bo.write(arr, 0)
             bo.sync(self.TO)
             self.streams[seg] = (bo, arr.nbytes)
+        # One run object per segment, arguments bound once: every dispatch
+        # takes the same buffers, so a request only has to start it.
+        self.runs = {seg: self._new_run(seg) for seg in self.streams}
         self.seg_ms = {s: collections.deque(maxlen=512) for s in P.segments}
         self._ex = None
         self._compile_ops()
@@ -132,7 +135,7 @@ class NpuPipeline:
             if st[0] == "host":
                 hp = st[1]
                 src_sync = None
-                if hp.kind != "planes_img":
+                if hp.kind not in ("planes_img", "im2col_img"):
                     off, n = self._rng(hp.src)
                     src_sync = (n * 2, off * 2)
                 dst_syncs = [(n * 2, off * 2) for off, n in self._dst(hp)]
@@ -143,8 +146,7 @@ class NpuPipeline:
             while j < len(steps) and steps[j][0] == "layer":
                 j += 1
             seg = (steps[i][1], steps[j - 1][1] + 1)
-            bo, nbytes = self.streams[seg]
-            ops.append(("npu", seg, bo, nbytes))
+            ops.append(("npu", seg))
             i = j
         self._exec_ops = ops
         self._head_syncs = [
@@ -250,30 +252,52 @@ class NpuPipeline:
     def _rng(self, t):
         s = self.P.slots[t]
         r = self.P.regions[s.region]
-        return r["base"], r["pix"] * r["pitch"]
+        return r["base"] + (s.c0 // 32) * r["pix"] * 32, len(s.li) * r["pix"]
 
     def _dst(self, hp):
+        if hp.kind == "im2col_img":
+            return [(hp.info["base"], hp.info["pix"] * hp.info["pitch"])]
         if hp.kind.startswith("planes"):
             ch = 32 if hp.kind == "planes_img" else len(self.P.slots[hp.src].li)
             n = hp.info["pix"] * ch
             return [(hp.info["E"], n), (hp.info["O"], n)]
         return [self._rng(hp.dst)]
 
-    def _dispatch_bo(self, seg, bo, nbytes):
+    def _new_run(self, seg):
+        bo, nbytes = self.streams[seg]
+        run = self.pyxrt.run(self.k)
+        for i, arg in enumerate((3, bo, nbytes, self.bA, self.bW, self.bC)):
+            run.set_arg(i, arg)
+        return run
+
+    #: why the pipeline must not touch its buffers again, once a run has failed
+    _fault: str | None = None
+
+    def _refuse_after_fault(self):
+        if self._fault:
+            raise NpuTimeout(self._fault)
+
+    def _dispatch(self, seg):
+        self._refuse_after_fault()
         t0 = time.perf_counter()
-        r = self.k(3, bo, nbytes, self.bA, self.bW, self.bC)
-        if r.wait(self.timeout_ms) != self.pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
-            raise NpuTimeout(
+        r = self.runs[seg]
+        try:
+            r.start()
+            state = r.wait(self.timeout_ms)
+        except Exception as e:
+            # The run may still be in flight, on buffers every segment shares.
+            self._fault = f"segment {seg} failed and may still be running: {e}"
+            raise NpuTimeout(self._fault) from e
+        if state != self.pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
+            self._fault = (
                 f"segment {seg} did not complete within {self.timeout_ms} ms "
                 f"(state {r.state()})"
             )
+            raise NpuTimeout(self._fault)
         self.seg_ms[seg].append((time.perf_counter() - t0) * 1e3)
 
-    def _dispatch(self, seg):
-        bo, nbytes = self.streams[seg]
-        self._dispatch_bo(seg, bo, nbytes)
-
     def _run_steps(self, x_chw, host_pass):
+        self._refuse_after_fault()
         steps = self.P.steps
         i = 0
         while i < len(steps):
@@ -290,35 +314,41 @@ class NpuPipeline:
 
     # -- native path -------------------------------------------------------------------
     def _host_native(self, hp, x_chw):
-        if hp.kind != "planes_img":
+        is_img = hp.kind in ("planes_img", "im2col_img")
+        if not is_img:
             off, n = self._rng(hp.src)
             self.bC.sync(self.FROM, n * 2, off * 2)
-        self.hp.run(hp, img_chw=x_chw[0] if hp.kind == "planes_img" else None)
+        self.hp.run(hp, img_chw=x_chw[0] if is_img else None)
         for off, n in self._dst(hp):
             self.bC.sync(self.TO, n * 2, off * 2)
 
-    def _run_compiled(self, x_chw, check_input=False):
-        img_chw = x_chw[0]
-        bC, TO, FROM = self.bC, self.TO, self.FROM
+    def _run_host_op(self, hp, img_chw, check_input, src_sync, dst_syncs):
+        buf_c, sync_to, sync_from = self.bC, self.TO, self.FROM
         hp_runner = self.hp
+        if hp.kind in ("planes_img", "im2col_img"):
+            if check_input:
+                hp_runner.run_planes_img_chw_checked(hp, img_chw)
+            else:
+                hp_runner.run(hp, img_chw=img_chw)
+        else:
+            if src_sync is not None:
+                buf_c.sync(sync_from, src_sync[0], src_sync[1])
+            hp_runner.run(hp)
+        for nbytes, byte_off in dst_syncs:
+            buf_c.sync(sync_to, nbytes, byte_off)
+
+    def _run_compiled(self, x_chw, check_input=False):
+        self._refuse_after_fault()
+        img_chw = x_chw[0]
+        buf_c, sync_from = self.bC, self.FROM
         for op in self._exec_ops:
             if op[0] == "npu":
-                self._dispatch_bo(op[1], op[2], op[3])
+                self._dispatch(op[1])
             else:
                 _, hp, src_sync, dst_syncs = op
-                if hp.kind == "planes_img":
-                    if check_input:
-                        hp_runner.run_planes_img_chw_checked(hp, img_chw)
-                    else:
-                        hp_runner.run(hp, img_chw=img_chw)
-                else:
-                    if src_sync is not None:
-                        bC.sync(FROM, src_sync[0], src_sync[1])
-                    hp_runner.run(hp)
-                for nbytes, byte_off in dst_syncs:
-                    bC.sync(TO, nbytes, byte_off)
+                self._run_host_op(hp, img_chw, check_input, src_sync, dst_syncs)
         for nbytes, byte_off in self._head_syncs:
-            bC.sync(FROM, nbytes, byte_off)
+            buf_c.sync(sync_from, nbytes, byte_off)
 
     def head_inputs_native(self, x_chw):
         self._run_compiled(x_chw, check_input=False)
@@ -378,6 +408,12 @@ class NpuPipeline:
                 self.a16[off : off + n] = plan.bf16_bits(ex.arena[off : off + n])
                 self.bC.sync(self.TO, n * 2, off * 2)
 
+        if hp.kind == "im2col_img":
+            ex.arena[:] = 0
+            ex.img = np.ascontiguousarray(x_chw[0].transpose(1, 2, 0))
+            ex.im2col_img(hp)
+            push(self._dst(hp))
+            return
         if hp.kind == "planes_img":
             ex.arena[:] = 0
             ex.img = np.ascontiguousarray(x_chw[0].transpose(1, 2, 0))

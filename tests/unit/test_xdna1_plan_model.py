@@ -564,7 +564,7 @@ class TestPlanModelSynthetic(unittest.TestCase):
     def test_layers_and_specs(self):
         kinds = [(e.spec.kind, e.spec.mode, e.spec.Nreal) for e in self.P.layers]
         self.assertEqual(
-            kinds, [("s", 1, 64), ("p", 1, 64), ("t", 1, 32), ("p", 0, 18)]
+            kinds, [("p", 1, 64), ("p", 1, 64), ("t", 1, 32), ("p", 0, 18)]
         )
         head = self.P.layers[3].spec
         self.assertEqual(head.Cin, 96)  # stored width of the concat: 32 + 2 x 32
@@ -580,12 +580,16 @@ class TestPlanModelSynthetic(unittest.TestCase):
         )  # x and y terms of the sum share their weights
 
     def test_arena_sizes_are_consistent(self):
+        from frigate_xdna.backends.xdna1 import plan
+
         total = sum(
             r["pix"] * r["pitch"] for r in self.P.regions.values() if not r.get("skip")
         )
         self.assertGreaterEqual(self.P.act_elems, total)
+        want_weights = sum((e.spec.K + 32) * e.spec.N for e in self.P.layers)
+        self.assertEqual(self.P.w_weights_elems, want_weights)
         self.assertEqual(
-            self.P.w_elems, sum((e.spec.K + 32) * e.spec.N for e in self.P.layers)
+            self.P.w_elems, want_weights + plan.seg_header_elems(self.P.segments)
         )
 
 
@@ -631,7 +635,16 @@ class TestPlanModelMultiSize(unittest.TestCase):
             a16 = plan.bf16_bits(ex_bf.arena)
             hpx = hostpass.HostPasses(P, a16)
             for hp in [st[1] for st in P.steps if st[0] == "host"]:
-                if hp.kind == "planes_img":
+                if hp.kind == "im2col_img":
+                    pn = hp.info["pix"] * hp.info["pitch"]
+                    po = hp.info["base"]
+                    a16[po : po + pn] = 0
+                    hpx.run_planes_img_chw_checked(hp, x_chw[0])
+                    np.testing.assert_array_equal(
+                        plan.from_bf16_bits(a16[po : po + pn]),
+                        ex_bf.arena[po : po + pn],
+                    )
+                elif hp.kind == "planes_img":
                     pn = hp.info["pix"] * 32
                     for po in (hp.info["E"], hp.info["O"]):
                         a16[po : po + pn] = 0
@@ -655,9 +668,9 @@ class TestPlanModelMultiSize(unittest.TestCase):
                 else:
                     ds = P.slots[hp.dst]
                     dr = P.regions[ds.region]
-                    doff, dn = dr["base"], dr["pix"] * dr["pitch"]
-                    view = a16[doff : doff + dn].reshape(dr["pix"], dr["pitch"])
-                    view[:, ds.c0 : ds.c0 + len(ds.li)] = 0
+                    doff = dr["base"] + (ds.c0 // 32) * dr["pix"] * 32
+                    dn = len(ds.li) * dr["pix"]
+                    a16[doff : doff + dn] = 0
                     hpx.run(hp)
                     np.testing.assert_array_equal(
                         plan.from_bf16_bits(a16[doff : doff + dn]),

@@ -1,5 +1,7 @@
 import unittest
 
+import numpy as np
+
 from frigate_xdna.backends.xdna1 import plan
 
 
@@ -83,6 +85,116 @@ class TestSpec(unittest.TestCase):
         self.assertEqual(len(plan.table_str([a, b]).split(",")), 2)
 
 
+def _spec(n=64, h=40, cin=32, **kw):
+    """A legal 3x3 layer: input at 0, output and weights at 0."""
+    f = dict(in_P=64, out_P=n, Nreal=n, lay="shr")
+    f.update(kw)
+    return plan.LayerSpec("t", h, cin, n, 1, 0, 0, f["in_P"], 0, 0, f["out_P"], 0,
+                          0, f["Nreal"], f["lay"])
+
+
+def _decode_header(u16):
+    """Invert the `dims.B` permutation back to the int32 tile the core reads."""
+    return np.ascontiguousarray(
+        u16.reshape(4, 8, 8, 4).transpose(0, 2, 1, 3).reshape(1024)
+    ).view(np.int32)
+
+
+class TestSegmentHeaders(unittest.TestCase):
+    def test_every_column_gets_the_fields_of_each_layer(self):
+        sp = _spec(n=96, out_P=96, in_P=96)
+        u16, offsets = plan.pack_seg_headers([sp], [(0, 1)], 64, base_w_elems=5000)
+        self.assertEqual(u16.size, plan.seg_header_elems([(0, 1)]))
+        _g, n_groups, sched, passes = plan.pair_schedule(sp, 64, 32, 4)
+        geo = plan.layer_geo(sp, 64)
+        for col in range(4):
+            gr, _lc, rn_col, blocks = sched[col]
+            self.assertEqual(offsets[((0, 1), 0, col)], 5000 + col * 1024)
+            hdr = _decode_header(u16[col * 1024 : (col + 1) * 1024])
+            self.assertEqual(
+                list(hdr[:15]),
+                [1, 0, 1, blocks, rn_col, 1, gr * 256, n_groups * 256, geo["Wp"],
+                 geo["hwp"], 1, geo["clo"], geo["chi"], 1, passes[col // 2]],
+            )
+
+    def test_a_long_segment_is_split_into_chained_batches(self):
+        count = plan.HDR_SLOTS + 1
+        u16, offsets = plan.pack_seg_headers([_spec()] * count, [(0, count)], 64)
+        self.assertEqual(u16.size, 2 * 4 * 1024)
+        first = _decode_header(u16[offsets[((0, count), 0, 0)] :][:1024])
+        last = _decode_header(u16[offsets[((0, count), 1, 0)] :][:1024])
+        self.assertEqual((first[0], first[1]), (plan.HDR_SLOTS, 1))
+        self.assertEqual((last[0], last[1]), (1, 0))
+
+    def test_no_segments_need_no_headers(self):
+        u16, offsets = plan.pack_seg_headers([], [], 64)
+        self.assertEqual((u16.size, offsets), (0, {}))
+
+    def test_duplicate_and_invalid_segments_are_rejected(self):
+        specs = [_spec()]
+        with self.assertRaises(ValueError):
+            plan.pack_seg_headers(specs, [(0, 1), (0, 1)], 64)
+        for bad in ([(0,)], [(1, 1)], [(1, 0)], [(-1, 1)], [(0, 2)]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                plan.pack_seg_headers(specs, bad, 64)
+
+
+class TestLayerLegality(unittest.TestCase):
+    BIG = 1 << 22
+
+    def _errors(self, sp, a=BIG, w=BIG, act=BIG):
+        return " | ".join(plan.check_layer(sp, 64, a, w, act))
+
+    def test_a_legal_layer_has_no_errors(self):
+        self.assertEqual(self._errors(_spec()), "")
+
+    def test_each_illegal_shape_is_named(self):
+        odd = plan.LayerSpec("t", 40, 32, 64, 1, 1, 0, 64, 16, 0, 64, 0, 0, 64, "shr")
+        self.assertIn("multiples of 32", self._errors(odd))
+        self.assertIn("exceed pitch 32", self._errors(_spec(cin=64, in_P=32)))
+        self.assertIn("positive multiple of 32", self._errors(_spec(n=48)))
+        self.assertIn("smaller than padded", self._errors(_spec(n=32, Nreal=40,
+                                                                out_P=64)))
+        self.assertIn("exceeds output pitch", self._errors(_spec(out_P=32)))
+
+    def test_a_walk_outside_its_buffer_is_named(self):
+        self.assertIn("B walk out of bounds", self._errors(_spec(), w=100))
+        self.assertIn("A walk out of bounds", self._errors(_spec(), a=100))
+        self.assertIn("C drain out of bounds", self._errors(_spec(), act=100))
+
+    def test_a_stride_past_the_shim_limit_is_refused(self):
+        self.assertIn("shim BD limit",
+                      plan._check_bd_dims((2, 4), (plan.MAX_SHIM_STRIDE + 1, 1)))
+
+
+class TestColumnSchedules(unittest.TestCase):
+    def test_every_block_of_every_tile_is_computed_once(self):
+        for n_cols in (1, 2, 4):
+            for n, h in ((32, 40), (64, 20), (96, 40), (192, 80)):
+                sp = _spec(n=n, h=h)
+                blocks = plan.layer_geo(sp, 64)["M"] // (plan.N_ROWS * 64)
+                g, ng, sched, _pp = plan.pair_schedule(sp, 64, 32, n_cols)
+                pairs = [
+                    (gr + mb_idx * ng, lc + q * g)
+                    for gr, lc, rn_col, my_m_blks in sched
+                    for mb_idx in range(my_m_blks)
+                    for q in range(rn_col)
+                ]
+                expected = [(mb, nt) for mb in range(blocks) for nt in range(n // 32)]
+                self.assertEqual(sorted(pairs), expected, (n_cols, n, h))
+
+    def test_bf16_weights_are_the_rounded_float_packing(self):
+        rng = np.random.default_rng(3)
+        w = rng.standard_normal((64, 32, 3, 3)).astype(np.float32)
+        b = rng.standard_normal(64).astype(np.float32)
+        sp = _spec()
+        bits = plan.pack_weights_grouped(sp, w, b, 64)
+        floats = plan.pack_weights_grouped(sp, w, b, 64, as_float=True)
+        np.testing.assert_array_equal(
+            bits, plan.bf16_bits(floats.astype(np.float32)).reshape(bits.shape)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -156,47 +268,58 @@ class TestHostNumerics(unittest.TestCase):
             )
 
     def test_col_schedule_and_walks(self):
-        # N=32 -> g=1, n_groups=4: all 4 columns run separate M-blocks.
+        # N=32, H=40 (7 m_blks) -> 2x2 A-broadcast: pair 0 = cols(0,1),
+        # pair 1 = cols(2,3); g=1, n_groups=2: cols (0, 2) compute rn_col=1
+        # while partner cols (1, 3) wait on A.
         sp32 = plan.LayerSpec("t", 40, 32, 32, 1, 1, 0, 64, 0, 0, 64, 0, 0, 24, "shr")
-        g, ng, cols = plan.col_schedule(sp32, m=64)
-        self.assertEqual((g, ng), (1, 4))
-        self.assertEqual([c[0] for c in cols], [0, 1, 2, 3])  # distinct gr
-        self.assertEqual([c[1] for c in cols], [0, 0, 0, 0])  # all lc=0
-        self.assertEqual([c[2] for c in cols], [1, 1, 1, 1])  # rn_col=1
-        self.assertTrue(all(c[3] >= 1 for c in cols))
+        g, ng, cols, pp = plan.pair_schedule(sp32, m=64)
+        self.assertEqual((g, ng, pp), (1, 2, [1, 1]))
+        self.assertEqual([c[0] for c in cols], [0, 0, 1, 1])  # pair m-group
+        self.assertEqual([c[1] for c in cols], [0, 1, 0, 1])
+        self.assertEqual([c[2] for c in cols], [1, 0, 1, 0])
+        self.assertEqual([c[3] for c in cols], [4, 4, 3, 3])
 
-        # N=64 -> g=2, n_groups=2.
+        # N=64, H=40 (7 m_blks) -> g=2, n_groups=2 with rn_col=1 on every col.
         sp64 = plan.LayerSpec("t", 40, 32, 64, 1, 1, 0, 64, 0, 0, 64, 0, 0, 48, "shr")
-        g, ng, cols = plan.col_schedule(sp64, m=64)
-        self.assertEqual((g, ng), (2, 2))
-        self.assertEqual([(c[0], c[1]) for c in cols], [(0, 0), (0, 1), (1, 0), (1, 1)])
+        g, ng, cols, pp = plan.pair_schedule(sp64, m=64)
+        self.assertEqual((g, ng, pp), (2, 2, [1, 1]))
+        self.assertEqual([c[2] for c in cols], [1, 1, 1, 1])
+        self.assertEqual([c[3] for c in cols], [4, 4, 3, 3])
 
-        # N=96 -> g=3, n_groups=1: col 3 idle.
+        # N=96, H=40 (7 m_blks) -> g=2, n_groups=2 with rn_col=[2, 1, 2, 1].
         sp96 = plan.LayerSpec("t", 40, 32, 96, 1, 1, 0, 96, 0, 0, 96, 0, 0, 80, "shr")
-        g, ng, cols = plan.col_schedule(sp96, m=64)
-        self.assertEqual((g, ng), (3, 1))
-        self.assertEqual(cols[3], (0, 0, 0, 0))
+        g, ng, cols, pp = plan.pair_schedule(sp96, m=64)
+        self.assertEqual((g, ng, pp), (2, 2, [1, 1]))
+        self.assertEqual([c[2] for c in cols], [2, 1, 2, 1])
 
-        # N=192 1x1 -> g=4, n_groups=1, rn_col=(2, 2, 1, 1).
+        # N=192 1x1, H=20 (2 m_blks) -> g=2, n_groups=2, rn_col=3.
         sp192 = plan.LayerSpec(
             "p", 20, 64, 192, 1, 1, 0, 64, 0, 0, 192, 0, 100, 180, "shr"
         )
-        g, ng, cols = plan.col_schedule(sp192, m=64)
-        self.assertEqual((g, ng), (4, 1))
-        self.assertEqual([c[2] for c in cols], [2, 2, 1, 1])
+        g, ng, cols, pp = plan.pair_schedule(sp192, m=64)
+        self.assertEqual((g, ng, pp), (2, 2, [1, 1]))
+        self.assertEqual([c[2] for c in cols], [3, 3, 3, 3])
         self.assertEqual(
-            plan.b_walk(sp192, 0, g, 2),
-            (100, (2, 3, 32, 32), (128, 32 * 192, 192, 1)),
+            plan.b_walk_pass(sp192, 0, g, 3, 0),
+            (100, (9, 32, 32), (1024, 32, 1)),
         )
         self.assertEqual(
-            plan.b_walk(sp192, 2, g, 1),
-            (164, (3, 32, 32), (32 * 192, 192, 1)),
+            plan.b_walk_pass(sp192, 1, g, 3, 0),
+            (100 + 3 * 3 * 1024, (9, 32, 32), (1024, 32, 1)),
         )
-        aw = plan.a_walks(sp192, 64, 0, 256, rn_col=2)
-        self.assertEqual(aw[0][1], (2, 2, 256, 32))
-        cw = plan.c_walk_col(sp192, 64, 0, 0, g, 2)
-        self.assertEqual(cw[1], (2, 256, 32))
-        self.assertEqual(cw[2], (128, 192, 1))
+        aw0 = plan.a_walks_half(sp192, 64, 0, 0)
+        self.assertEqual(len(aw0), 1)
+        self.assertEqual(aw0[0][1], (2, 2, 68, 32))
+        cw = plan.c_walks_pass(sp192, 64, 0, 0, g, 3, 0)
+        self.assertEqual(len(cw), 1)
+        self.assertEqual(cw[0][1], (3, 256, 32))
+        self.assertEqual(cw[0][2], (2 * plan.pix_count(20, "shr", 64) * 32, 32, 1))
+
+        # Stride-2 sends 6 A fills per half (3 dy x 2 parities).
+        sp_s = plan.LayerSpec(
+            "s", 40, 64, 128, 1, 1, 0, 64, 0, 0, 128, 0, 0, 128, "shr", 10000
+        )
+        self.assertEqual(len(plan.a_walks_half(sp_s, 64, 0, 0)), 6)
 
     def test_check_layer_valid_and_rejects_bad_bounds(self):
         sp = plan.LayerSpec("t", 10, 32, 64, 1, 1, 0, 64, 0, 1000, 64, 0, 0, 48, "shr")
@@ -205,3 +328,106 @@ class TestHostNumerics(unittest.TestCase):
         self.assertEqual(plan.check_layer(sp, 64, 0, w_elems, act_elems), [])
         self.assertTrue(plan.check_layer(sp, 64, 0, w_elems - 1, act_elems))
         self.assertTrue(plan.check_layer(sp, 64, 0, w_elems, 1000 + 100))
+
+        # Drained span must fit padded N columns, not only rounded Nreal.
+        sp_narrow_pitch = plan.LayerSpec(
+            "t", 10, 32, 64, 1, 1, 0, 64, 0, 0, 32, 0, 0, 32, "shr"
+        )
+        errs = plan.check_layer(sp_narrow_pitch, 64, 0, 1 << 20, 1 << 20)
+        self.assertTrue(any("drained span" in e for e in errs), errs)
+
+    def test_batch_walks_and_fallbacks(self):
+        # 1x1 Cin=32 multi-step: A, B, C all collapse into single batched walks.
+        sp_p32 = plan.LayerSpec(
+            "p", 160, 32, 32, 1, 1, 10000, 32, 0, 900000, 32, 0, 0, 32, "shr"
+        )
+        aw = plan.a_walks_half_batch(sp_p32, 64, 0, 2, 51, 0)
+        self.assertEqual(len(aw), 1)
+        self.assertEqual(aw[0][1], (51, 2, 68, 32))
+        self.assertEqual(aw[0][2], (16384, 2048, 32, 1))
+        bw = plan.b_walk_batch(sp_p32, 0, 1, 1, 0, 51)
+        self.assertEqual(bw, [(0, (51, 2, 32, 32), (0, 1024, 32, 1))])
+        cw = plan.c_walks_batch(sp_p32, 64, 0, 2, 51, 0, 1, 1, 0)
+        self.assertEqual(len(cw), 1)
+        self.assertEqual(cw[0][1], (51, 256, 32))
+        self.assertEqual(cw[0][2], (16384, 32, 1))
+
+        # batch_steps > 64 falls back to unrolled single-step walks.
+        self.assertEqual(len(plan.a_walks_half_batch(sp_p32, 64, 0, 2, 65, 0)), 65)
+        self.assertEqual(len(plan.b_walk_batch(sp_p32, 0, 1, 1, 0, 65)), 65)
+        self.assertEqual(len(plan.c_walks_batch(sp_p32, 64, 0, 2, 65, 0, 1, 1, 0)), 65)
+
+        # C batch > MAX_SHIM_STRIDE on g * c_stride falls back cleanly.
+        sp_big_c = plan.LayerSpec(
+            "p", 320, 32, 64, 1, 1, 0, 32, 0, 0, 64, 0, 0, 64, "shr"
+        )
+        cw_big = plan.c_walks_batch(sp_big_c, 64, 0, 2, 4, 0, 2, 1, 0)
+        # rn_p == 1 -> still collapses cleanly even when c_stride is huge.
+        self.assertEqual(len(cw_big), 1)
+        # g=1 with rn_col=2 has g * c_stride > MAX_SHIM_STRIDE -> falls back.
+        cw_split = plan.c_walks_batch(sp_big_c, 64, 0, 2, 2, 0, 1, 2, 0)
+        self.assertEqual(len(cw_split), 4)
+
+    def test_wide_b_walks_split_above_1023_tiles(self):
+        # Cin=1824 3x3 -> K/32=513; at N=128 H=32 (rn_col=2) one pass needs 1028 tiles.
+        sp_wide = plan.LayerSpec(
+            "t", 32, 1824, 128, 1, 1, 0, 1824, 0, 0, 128, 0, 0, 128, "shr"
+        )
+        walks = plan.b_walks_pass(sp_wide, 0, 2, 2, 0)
+        self.assertEqual(
+            walks,
+            [
+                (0, (1023, 32, 32), (1024, 32, 1)),
+                (1023 * 1024, (5, 32, 32), (1024, 32, 1)),
+            ],
+        )
+        with self.assertRaises(ValueError):
+            plan.b_walk_pass(sp_wide, 0, 2, 2, 0)
+        self.assertEqual(plan.b_walk_batch(sp_wide, 0, 2, 2, 0, 2), walks * 2)
+        self.assertEqual(plan.check_layer(sp_wide, 64, 0, 1 << 26, 1 << 26), [])
+
+    def test_layer_act_ranges_and_overlap(self):
+        sp_s = plan.LayerSpec(
+            "s", 40, 64, 128, 1, 1, 0, 64, 0, 500000, 128, 0, 0, 128, "shr", 200000
+        )
+        ins, out = plan.layer_act_ranges(sp_s, 64)
+        self.assertEqual(len(ins), 2)
+        self.assertEqual(out[0], 500000)
+        self.assertTrue(plan.ranges_overlap((0, 10), (9, 20)))
+        self.assertFalse(plan.ranges_overlap((0, 10), (10, 20)))
+        self.assertFalse(plan.ranges_overlap(ins[0], out))
+        sp_ext = plan.LayerSpec("p", 10, 32, 32, 1, 0, 0, 32, 0, 0, 32, 0)
+        self.assertEqual(plan.layer_act_ranges(sp_ext, 64)[0], ())
+
+    def test_pack_weights_grouped_dx_q_roundtrip(self):
+        import numpy as np
+
+        rng = np.random.default_rng(7)
+        for kind, kh in (("t", 3), ("s", 3), ("p", 1)):
+            cin, cout = 64, 256
+            w = rng.standard_normal((cout, cin, kh, kh)).astype(np.float32)
+            b = rng.standard_normal(cout).astype(np.float32)
+            sp = plan.LayerSpec(
+                kind, 20, cin, cout, 1, 1, 0, cin, 0, 0, cout, 0, 0, cout, "shr", 1000
+            )
+            flat = plan.pack_weights_grouped(sp, w, b, m=64, as_float=True)
+            k_tiles = sp.K // 32
+            g, _ng, sched = plan.col_schedule(sp, m=64)
+            rn_col = sched[0][2]
+            self.assertGreaterEqual(rn_col, 2)
+            bv = flat[: (k_tiles + 1) * rn_col * 32 * 32]
+            B_pass = plan.unpack_pass_weights(sp, bv, rn_col)
+            # Re-pack reference without [q][dx] swap to check exact inverse
+            mat = plan.pack_weights(kind, w, b, cin, cout, as_float=True).reshape(
+                k_tiles + 1, 32, cout // 32, 32
+            )
+            n_idx = [q * g for q in range(rn_col)]
+            ref = mat[:, :, n_idx, :].reshape(sp.K + 32, rn_col * 32)
+            self.assertTrue(np.array_equal(B_pass, ref))
+            if kind == "t":
+                # First (dy=0, chunk=0, q=0) holds dx=0,1,2 contiguously.
+                tiles = bv[: k_tiles * rn_col * 1024].reshape(-1, 32, 32)
+                for dx in range(3):
+                    np.testing.assert_array_equal(
+                        tiles[dx], ref[dx * 32 : (dx + 1) * 32, :32]
+                    )

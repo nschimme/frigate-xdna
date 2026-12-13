@@ -686,6 +686,7 @@ class Supervisor:
                 "artifact_sha256": sha256_bytes(rai_bytes),
                 "recipe_id": ident["recipe_id"],
                 "target_profile": ident["target"],
+                "artifact_compat": ident["compat"],
                 "compile_stats": {
                     "wall_s": round(result.wall_s, 1),
                     "peak_rss_kb": result.peak_rss_kb,
@@ -700,6 +701,7 @@ class Supervisor:
                 "artifact_sha256": sha256_bytes(rai_bytes),
                 "recipe_id": ident["recipe_id"],
                 "target_profile": ident["target"],
+                "artifact_compat": ident["compat"],
                 "note": "fake compile stand-in; not deployable"}
         else:
             raise FxdnaError(5, "COMPILE_FAILED",
@@ -765,15 +767,35 @@ class Supervisor:
 
     def _backend_ok(self, compile_key: str) -> bool:
         """A cached row is usable only if its manifest names this backend."""
+        manifest = self._artifact_manifest(compile_key)
+        return manifest is not None and \
+            manifest.get("backend") == self.compiler_backend_id and \
+            self._compat_ok(manifest)
+
+    def _check_compat(self, compile_key: str) -> None:
+        if not self._compat_ok(self._artifact_manifest(compile_key)):
+            raise FxdnaError(NOT_READY, "NOT_PREPARED",
+                             f"artifact {compile_key[:12]}… was built by another"
+                             " version or for another NPU; prepare the model"
+                             " again")
+
+    def _artifact_manifest(self, compile_key: str) -> dict | None:
         try:
             with open(os.path.join(
                     self.data_dir, "artifacts", compile_key,
                     "artifact.json"), "rb") as f:
                 manifest = json.loads(f.read().decode())
         except (OSError, ValueError):
-            return False
-        return isinstance(manifest, dict) and \
-            manifest.get("backend") == self.compiler_backend_id
+            return None
+        return manifest if isinstance(manifest, dict) else None
+
+    def _compat_ok(self, manifest: dict | None) -> bool:
+        """An XDNA1-backend artifact is bound to the memory layout of the host
+        code that serves it: one built for another layout must not load."""
+        if self.compiler_backend_id != _xdna1.BACKEND_ID:
+            return True
+        compat = _xdna1.ARTIFACT_COMPAT_ID
+        return manifest is not None and manifest.get("artifact_compat") == compat
 
     def _invalidate_artifact(self, compile_key: str) -> None:
         """Move a stale artifact aside and drop its row (never in place)."""
@@ -1216,6 +1238,8 @@ class Supervisor:
             raise FxdnaError(NOT_READY, "NOT_PREPARED",
                              f"no prepared artifact for {parsed['ref']}")
         compile_key = row[0][0]
+        # activate_worker only answers yes or no: say why a stale one is refused
+        self._check_compat(compile_key)
         if not self.activate_worker(compile_key):
             raise FxdnaError(DEVICE_UNAVAILABLE, "ACTIVATION_FAILED",
                              f"worker refused artifact for {parsed['ref']};"
@@ -1235,6 +1259,7 @@ class Supervisor:
         if art is None:
             raise FxdnaError(NOT_READY, "NOT_PREPARED",
                              f"unknown artifact {compile_key[:12]}…")
+        self._check_compat(compile_key)
         source_sha = art["source_sha256"] or ""
         src_path = os.path.join(self.data_dir, "sources", source_sha,
                                 SOURCE_ONNX_NAME)

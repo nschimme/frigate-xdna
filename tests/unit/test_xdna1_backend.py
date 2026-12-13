@@ -3,7 +3,9 @@
 The compile script is replaced by a tiny stand-in so no toolchain is needed.
 """
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -184,6 +186,52 @@ class TestSupervisorSelection(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_artifacts_of_another_layout_are_neither_reused_nor_activated(self):
+        from unittest import mock
+
+        from frigate_xdna.config import load_config
+        from frigate_xdna.errors import FxdnaError
+        from frigate_xdna.supervisor import Supervisor
+
+        env = {
+            "FXDNA_BACKEND": "xdna1",
+            "FXDNA_XDNA1_TOOLS": _tools_dir(),
+            "FXDNA_XDNA1_PYTHON": sys.executable,
+        }
+        with mock.patch.dict(os.environ, env):
+            sup = Supervisor(load_config({}), data_dir=tempfile.mkdtemp())
+        self.addCleanup(sup.stop)
+        old, older, new = "0" * 64, "1" * 64, "2" * 64
+        for key, compat in (
+            (old, "xdna1-artifact-v1"),
+            (older, None),  # written before the manifest carried it
+            (new, xdna1.ARTIFACT_COMPAT_ID),
+        ):
+            path = os.path.join(sup.data_dir, "artifacts", key)
+            os.makedirs(path)
+            manifest = {
+                "backend": xdna1.BACKEND_ID,
+                "target_profile": xdna1.TARGET_PROFILE,
+                "artifact_compat": compat,
+            }
+            with open(os.path.join(path, "artifact.json"), "w") as f:
+                json.dump(manifest, f)
+            sup.registry.add_artifact(
+                key, "s" * 64, "d" * 64, 1, "r", xdna1.TARGET_PROFILE
+            )
+        for key in (old, older):
+            self.assertFalse(sup._backend_ok(key))
+            with self.assertRaises(FxdnaError) as cm:
+                sup._inspect_activation(key)
+            self.assertEqual(cm.exception.error_code, "NOT_PREPARED")
+            self.assertIn("prepare the model again", str(cm.exception))
+        self.assertTrue(sup._backend_ok(new))
+        sup.registry.create_job("job", "local://m", old, "boot")
+        sup.registry.execute("UPDATE jobs SET stage='PREPARED' WHERE uuid='job'")
+        with self.assertRaises(FxdnaError) as cm:
+            sup.activate("local://m")
+        self.assertEqual(cm.exception.error_code, "NOT_PREPARED")
+
     def test_reactivating_the_live_artifact_is_a_noop_on_xdna1(self):
         from frigate_xdna.config import load_config
         from frigate_xdna.supervisor import Supervisor
@@ -236,6 +284,23 @@ class TestSupervisorSelection(unittest.TestCase):
             self.assertEqual(sup._identity()["target"], sv.TARGET_PROFILE)
         finally:
             sup.stop()
+
+
+class TestGeneratorRefusal(unittest.TestCase):
+    def test_a_refused_layer_is_an_unsupported_model(self):
+        from unittest import mock
+
+        from frigate_xdna.backends.xdna1 import compile_model
+
+        said = "UNSUPPORTED_MODEL: layer 0 needs more DMA transfers"
+        done = subprocess.CompletedProcess([], 1, "", said + "\n")
+        args = dict.fromkeys(
+            ("layers", "segments", "a_elems", "w_elems", "act_elems", "sink"), "0"
+        )
+        with mock.patch.object(compile_model.subprocess, "run", return_value=done):
+            with self.assertRaises(SystemExit) as cm:
+                compile_model.build_stream(args, (0, 1), tempfile.mkdtemp())
+        self.assertEqual(str(cm.exception), said)
 
 
 class TestCompileSerialisation(unittest.TestCase):

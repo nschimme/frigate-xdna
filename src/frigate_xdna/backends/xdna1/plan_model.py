@@ -49,7 +49,7 @@ class Layer:
 
 @dataclass
 class HostPass:
-    kind: str  # planes_img, planes, planes_avg, avgpool, maxpool, resize, copy
+    kind: str  # im2col_img, planes_img, planes[_avg], avgpool, maxpool, resize, copy
     src: str
     dst: str
     info: dict = field(default_factory=dict)
@@ -1147,6 +1147,28 @@ class _Emitter:
             return self._planes_from_image(n)
         return self._planes_from_tensor(n)
 
+    def _im2col_from_image(self, n, wd):
+        out_size = self.inp_size // 2
+        pix = plan.pix_count(out_size, LAY, self.m)
+        g_shr = plan.geo(out_size, LAY)
+        info = {
+            "base": self.base,
+            "o": g_shr["O"],
+            "wp": g_shr["Wp"],
+            "pitch": 32,
+            "pix": pix,
+            "src": self.inp_name,
+            "level": out_size,
+            "src_level": self.inp_size,
+        }
+        self.planes[n.name] = info
+        self.base += pix * 32
+        self._host("im2col_img", self.inp_name, n.name, info)
+        li = list(range(27)) + [-1] * 5
+        sw = np.zeros((wd.shape[0], 32, 1, 1), np.float32)
+        sw[:, :27] = wd.transpose(0, 2, 3, 1).reshape(wd.shape[0], 27, 1, 1)
+        return _ConvInput(out_size, li, info["base"], 32), sw
+
     def _conv_kind(self, n, kernel):
         if kernel == 1:
             return "p"
@@ -1161,10 +1183,15 @@ class _Emitter:
             self.layer0 = {"node": n.name, "w": w, "b": b, "out": out}
         self.first_conv = False
         kind = self._conv_kind(n, w.shape[2])
-        src = self._conv_input(n, kind)
+        wd = _dense(w, _attr(n, "group", 1))
+        if kind == "s" and n.input[0] == self.inp_name and wd.shape[1] == 3:
+            src, sw = self._im2col_from_image(n, wd)
+            kind = "p"
+        else:
+            src = self._conv_input(n, kind)
+            sw = stored_weights(wd, src.li)
         osl = self.maps.slots[out]
         region = self.regions[osl.region]
-        sw = stored_weights(_dense(w, _attr(n, "group", 1)), src.li)
         c_out = w.shape[0]
         entries = (
             [(0, c_out)]
@@ -1272,10 +1299,11 @@ def build(model, m=DEFAULT_TILE_M):
     result.sink = emit.base
     result.sink_size = 0
     result.act_elems = emit.base
-    result.w_elems = emit.w_off
+    result.w_weights_elems = emit.w_off
     result.a_elems = 4096
     result.m = m
     result.segments = _segments(emit.steps)
+    result.w_elems = emit.w_off + plan.seg_header_elems(result.segments)
     return result
 
 
@@ -1360,6 +1388,7 @@ def _is_view(mp, ta, tb):
 def generator_args(mp):
     return {
         "layers": table(mp),
+        "segments": ",".join(f"{a}:{b}" for a, b in mp.segments),
         "a_elems": mp.a_elems,
         "w_elems": mp.w_elems,
         "act_elems": mp.act_elems,
@@ -1368,14 +1397,16 @@ def generator_args(mp):
 
 
 def weights_blob(mp):
-    return np.concatenate(
-        [
-            plan.pack_weights(
-                layer.spec.kind, layer.w, layer.b, layer.spec.Cin, layer.spec.N
-            )
-            for layer in mp.layers
-        ]
+    parts = [
+        plan.pack_weights_grouped(layer.spec, layer.w, layer.b, mp.m)
+        for layer in mp.layers
+    ]
+    base_w = sum((layer.spec.K + 32) * layer.spec.N for layer in mp.layers)
+    hdr_u16, _ = plan.pack_seg_headers(
+        [layer.spec for layer in mp.layers], mp.segments, mp.m, base_w_elems=base_w
     )
+    parts.append(hdr_u16)
+    return np.concatenate(parts)
 
 
 if __name__ == "__main__":

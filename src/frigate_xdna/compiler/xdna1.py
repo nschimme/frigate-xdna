@@ -25,7 +25,7 @@ from ..errors import INVALID_ARGS, NOT_READY, FxdnaError
 BACKEND_ID = "xdna1-bf16-v1"
 RECIPE_ID = "xdna1-bf16-v1"
 TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
-ARTIFACT_COMPAT_ID = "xdna1-artifact-v1"
+ARTIFACT_COMPAT_ID = "xdna1-artifact-v2"
 UNSUPPORTED_MARKER = "UNSUPPORTED_MODEL:"  # printed by compile_model.py
 _PKG = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "backends", "xdna1"))

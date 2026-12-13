@@ -83,6 +83,8 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
         str(args["sink"]),
         "-m",
         str(m),
+        "--segments",
+        args["segments"],
         "--segment",
         f"{a}:{b}",
         f"--xclbin-path={xb}",
@@ -97,6 +99,9 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
     )
     with open(os.path.join(d, "build.log"), "w") as fp:
         fp.write(r.stdout + r.stderr)
+    for line in r.stderr.splitlines():
+        if line.startswith(UNSUPPORTED_MARKER):
+            raise SystemExit(line)
     if r.returncode != 0 or not os.path.exists(ib) or not os.path.exists(xb):
         tail = (r.stderr or r.stdout)[-400:]
         raise RuntimeError(f"stream build {a}:{b} failed (rc {r.returncode}): {tail}")

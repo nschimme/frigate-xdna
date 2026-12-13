@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-FORMAT = "xdna1-bf16-v1"
+FORMAT = "xdna1-bf16-v2"  # v2: NC32HW arena, grouped weights
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 512  # manifest + xclbin + weights + head + one stream per segment
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
