@@ -1,32 +1,33 @@
-# YOLOv9 640 on XDNA1 (Phoenix, Ryzen 9 7940HS, 2026-12-09)
+# YOLOv9 640 on XDNA1 (Phoenix, Ryzen 9 7940HS, 2026-12-13)
 
 Scope: YOLOv9 T/S/M/C/E at **640 only** on one XDNA1 host, through the XDNA1 backend
 (`xdna1-bf16-v1`), plus dbro's Frigate-trained S/M/C (18 classes). Side-by-side with XDNA2:
 [SCALING-COMPARISON.md](SCALING-COMPARISON.md). 320 results: [YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md).
-Method, host and runtime are the same as the 320 report (appliance image, `prepare` -> `activate` ->
-N=300 + 20 warmup, one fixed tensor, then 20 real frames against ONNX Runtime fp32).
-`BENCH_SIZE=640`. Not run: stock Frigate, a Frigate replay, power.
+Method, host and runtime match the 320 report (offline `check_stream.py` = 0 problems across
+every segment, appliance image, `prepare` -> `activate` -> `health --ready` = 0 -> N=300 + 20
+warmup, one fixed tensor, CPU from the container's cgroup `cpu.stat`, then 20 real frames against ONNX
+Runtime fp32). Measured on 2026-12-13, before the rebase (see the 320 report). `BENCH_SIZE=640`. Not run: stock Frigate, a Frigate replay, power.
 
-Before each NPU run the fp32 plan executor matched ONNX Runtime on all six head tensors
-(max relative error <= 1.0e-4) and the bf16 executor was finite, on every graph below.
+Before the hardware sweep, `plan_model.build`, `plan_model.check`, offline `compile_model`, and
+`check_stream.py` passed with 0 problems on every graph below.
 
 ## Results
 
-| Var | ONNX SHA-256 | Compile s | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | 640/320 p50 | Accuracy vs ORT | First request after idle |
-|---|---|---|---|---|---|---|---|---|
-| T | `580b4520…` | 14.6 | 10.9 | 87.50 / 92.64 / 95.65 | 11.4 | 2.5x | 13/13 | 228 ms |
-| S | `f63d58e1…` | 16.2 | 24.6 | 127.90 / 132.45 / 135.35 | 7.8 | 2.6x | 23/23 | 253 ms |
-| M | `5f64f655…` | 29.4 | 53.4 | 250.00 / 255.13 / 258.39 | 4.0 | 2.9x | 24/24 | 395 ms |
-| C | `3e9cf461…` | 36.1 | 60.7 | 308.12 / 315.32 / 321.65 | 3.2 | 2.9x | 26/26 | 440 ms |
-| E | `9700852b…` | 82.3 | 145.8 | 696.67 / 706.70 / 716.87 | 1.4 | 2.9x | 32/32 | 827 ms |
+| Var | ONNX SHA-256 | Compile s | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | CPU (core-ms) | 640/320 p50 | Accuracy vs ORT | First request after idle |
+|---|---|---|---|---|---|---|---|---|---|
+| T | `580b4520…` | 10.4 | 9.5 | 51.69 / 54.56 / 56.68 | 19.1 | 14.7 | 2.7x | 13/13 | 187 ms |
+| S | `f63d58e1…` | 11.0 | 22.3 | 66.73 / 70.06 / 71.76 | 14.8 | 16.7 | 2.8x | 23/23 | 211 ms |
+| M | `5f64f655…` | 14.6 | 49.7 | 123.81 / 129.04 / 130.81 | 8.0 | 30.8 | 3.0x | 24/24 | 258 ms |
+| C | `3e9cf461…` | 18.9 | 56.3 | 134.99 / 139.65 / 141.96 | 7.4 | 27.0 | 3.0x | 26/26 | 285 ms |
+| E | `9700852b…` | 38.6 | 137.8 | 292.86 / 299.42 / 302.15 | 3.4 | 55.0 | 3.1x | 32/32 | 441 ms |
 
 dbro v2.2 (Frigate-trained, 18 classes):
 
-| Var | ONNX SHA-256 | Compile s | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | Accuracy vs ORT |
-|---|---|---|---|---|---|---|
-| S | `a2fffd93…` | 17.6 | 18.3 | 104.17 / 107.37 / 109.22 | 9.5 | 8/8 |
-| M | `ef25f4bd…` | 30.5 | 53.2 | 243.34 / 248.09 / 252.16 | 4.1 | 8/8 |
-| C | `f2ab4456…` | 36.0 | 60.5 | 301.36 / 308.38 / 313.38 | 3.3 | 9/9 |
+| Var | ONNX SHA-256 | Compile s | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | CPU (core-ms) | Accuracy vs ORT | First request after idle |
+|---|---|---|---|---|---|---|---|---|
+| S | `a2fffd93…` | 11.2 | 16.4 | 52.22 / 54.52 / 55.87 | 18.9 | 8.8 | 8/8 | 187 ms |
+| M | `ef25f4bd…` | 14.3 | 49.6 | 115.60 / 121.07 / 121.91 | 8.6 | 23.4 | 8/8 | 246 ms |
+| C | `f2ab4456…` | 18.1 | 56.2 | 127.50 / 131.44 / 132.59 | 7.8 | 19.6 | 9/9 | 265 ms |
 
 Full SHA-256 (oritromax/YOLOv9-onnx, 80 classes):
 T `580b45204e6edbf1f134bc40a3cdce4b13a500f0f2b13b11caa6071216ccd6e3`,
@@ -43,11 +44,14 @@ device idle afterwards. Peak compile RSS was not measured.
 
 ## Verdict
 
-* All eight 640 graphs compile and serve correctly, T-640 included (87.5 ms, 13/13 matched).
-* 640 costs about 2.5-2.9x the 320 latency.
-* Against Frigate's default 200 ms zmq timeout, only **T (87.5 ms), S (127.9 ms) and dbro S
-  (104.2 ms)** fit with margin. M, C and E exceed it on every request. The first request after
-  an idle gap exceeds 200 ms for all variants (228-827 ms).
+* All eight 640 graphs compile in 10.4–38.6 s, pass `check_stream.py` with 0 problems, and match
+  ONNX Runtime on every reference detection (`RESULT: PASS`, 0 wrongly zero replies).
+* 640 costs 2.7–3.1x the 320 latency (`2.0–2.4x` faster than the initial XDNA1 release).
+* Against Frigate's default 200 ms zmq timeout, **T (51.7 ms), S (66.7 ms), dbro S (52.2 ms),
+  M (123.8 ms), dbro M (115.6 ms), C (135.0 ms), and dbro C (127.5 ms)** all stay under 200 ms on
+  warm requests; **E-640 (292.9 ms)** still exceeds it. The first request after idle exceeds
+  200 ms for S/M/C/E-640 (`211–441 ms`), while T-640 and dbro S-640 stay at `187 ms`.
 * **Recommendation:** use 320 on XDNA1 ([YOLOV9-320-XDNA1.md](YOLOV9-320-XDNA1.md)); Frigate
-  crops the motion region to the detector size, so 640 mainly adds latency here. If 640 is
-  needed, S-640 (7.8 req/s) is the largest variant that stays under the timeout.
+  crops the motion region to the detector size, so 640 mainly adds latency here. When 640 is
+  needed, S-640 (`14.8–18.9 req/s`) or M/C-640 (`7.4–8.6 req/s` when kept awake) run reliably
+  under the timeout.
