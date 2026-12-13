@@ -16,6 +16,7 @@ private temp dir.
 """
 
 import json
+import mmap
 import os
 import socket
 import struct
@@ -61,12 +62,50 @@ def main(argv):
         else int(os.environ.get("FXDNA_NATIVE_FD", "3"))
     )
     sock = socket.socket(fileno=fd)
+    shm_mm = None
+    shm_mv = None
+    shm_env = os.environ.get("FXDNA_SHM_FD")
+    if shm_env:
+        sfd = None
+        try:
+            sfd = int(shm_env)
+            shm_mm = mmap.mmap(
+                sfd, 16 * 1024 * 1024, mmap.MAP_SHARED, mmap.PROT_READ
+            )
+            shm_mv = memoryview(shm_mm)
+        except (ValueError, OSError):
+            if shm_mm is not None:
+                shm_mm.close()
+            shm_mm = None
+            shm_mv = None
+        finally:
+            if sfd is not None:
+                try:
+                    os.close(sfd)
+                except OSError:
+                    pass
     hdr_buf = bytearray(MAX_HEADER)
     len_buf = bytearray(4)
     in_buf = bytearray(3 * 320 * 320 * 4)
     pipe, generation = None, 0
     expect_shape = (1, 3, 320, 320)
     expect_bytes = 3 * 320 * 320 * 4
+    try:
+        return _serve_loop(
+            sock, shm_mv, hdr_buf, len_buf, in_buf,
+            pipe, generation, expect_shape, expect_bytes,
+        )
+    finally:
+        if shm_mv is not None:
+            shm_mv.release()
+        if shm_mm is not None:
+            shm_mm.close()
+
+
+def _serve_loop(
+    sock, shm_mv, hdr_buf, len_buf, in_buf,
+    pipe, generation, expect_shape, expect_bytes,
+):
     while True:
         try:
             recv_into_buf(sock, len_buf, 4)
@@ -164,6 +203,7 @@ def main(argv):
                         base,
                         message_type="STATUS",
                         state="LOADED",
+                        shm_ready=shm_mv is not None,
                         explicit_cpu_work=cpu_work,
                     ),
                 )
@@ -191,11 +231,24 @@ def main(argv):
                     )
                 if shape != expect_shape:
                     raise ValueError(f"shape {shape} is not {expect_shape}")
-                if plen != expect_bytes:
-                    raise ValueError(
-                        f"byte count {plen} != shape product {expect_bytes}"
-                    )
-                x = np.frombuffer(payload_mv, dtype=np.float32).reshape(shape)
+                if "shm_length" in header:
+                    if shm_mv is None or plen != 0:
+                        raise ValueError("shared-memory INFER unavailable")
+                    shm_len = int(header["shm_length"])
+                    if shm_len < 0 or shm_len > len(shm_mv):
+                        raise ValueError(f"shm_length {shm_len} out of range")
+                    if shm_len != expect_bytes:
+                        raise ValueError(
+                            f"byte count {shm_len} != shape product {expect_bytes}"
+                        )
+                    infer_mv = shm_mv[:shm_len]
+                else:
+                    if plen != expect_bytes:
+                        raise ValueError(
+                            f"byte count {plen} != shape product {expect_bytes}"
+                        )
+                    infer_mv = payload_mv
+                x = np.frombuffer(infer_mv, dtype=np.float32).reshape(shape)
                 det = pipe.infer_detections(x)
                 body = np.ascontiguousarray(det, dtype="<f4").tobytes()
                 if not np.isfinite(det).all():
