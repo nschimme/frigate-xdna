@@ -773,7 +773,13 @@ class Supervisor:
         except (OSError, ValueError):
             return False
         return isinstance(manifest, dict) and \
-            manifest.get("backend") == self.compiler_backend_id
+            manifest.get("backend") == self.compiler_backend_id and \
+            self._target_ok(manifest.get("target_profile"))
+
+    def _target_ok(self, target_profile) -> bool:
+        """XDNA1-backend artifacts are built for one NPU generation; a data
+        directory moved to the other must not load them."""
+        return self.xdna1 is None or target_profile == self.xdna1.target_profile
 
     def _invalidate_artifact(self, compile_key: str) -> None:
         """Move a stale artifact aside and drop its row (never in place)."""
@@ -1235,6 +1241,10 @@ class Supervisor:
         if art is None:
             raise FxdnaError(NOT_READY, "NOT_PREPARED",
                              f"unknown artifact {compile_key[:12]}…")
+        if not self._target_ok(art["target_profile"]):
+            raise FxdnaError(NOT_READY, "NOT_PREPARED",
+                             f"artifact {compile_key[:12]}… was built for "
+                             f"{art['target_profile']}; prepare the model again")
         source_sha = art["source_sha256"] or ""
         src_path = os.path.join(self.data_dir, "sources", source_sha,
                                 SOURCE_ONNX_NAME)

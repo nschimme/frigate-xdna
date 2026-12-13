@@ -132,6 +132,15 @@ model:
 Frigate can also upload the model over ZMQ (the handshake), which prepares and loads it without
 `prepare`/`activate`.
 
+## XDNA2 (experimental, never run on hardware)
+
+The same open toolchain compiles the YOLOv9 models for XDNA2 (`npu2`, Strix class), with no
+vendor payload. Nothing has run on an XDNA2 NPU: loading, accuracy, speed and hang safety are
+unknown, so use a machine you can afford to reset. Set `FXDNA_XDNA1_TARGET=npu2`; without it
+the service refuses an XDNA2 device. Known limits: 4 of the 8 columns, the 4x8x4 matmul shape
+appears to use half of AIE2P's multiplier, and SiLU uses the native `tanh`, so ONNX Runtime
+accuracy checks must be repeated there. Artifacts are cached separately from XDNA1 ones.
+
 ## Behaviour to know
 
 - **Idle wake-up:** the NPU autosuspends after about 5 s idle; the first request after that

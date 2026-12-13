@@ -66,6 +66,12 @@ def _npu_device(sys_root: str) -> str | None:
     return None
 
 
+def npu_pci_id(sys_root: str, name: str) -> str | None:
+    """`vendor:device` of accel device `name` (e.g. accel0); None when not visible."""
+    dev = os.path.join(sys_root, ACCEL_CLASS, name, "device")
+    return _paired_id(dev, "vendor", "device")
+
+
 def _driver_name(dev: str) -> str | None:
     try:
         link = os.readlink(os.path.join(dev, "driver"))

@@ -79,7 +79,8 @@ class TestXdna1Backend(unittest.TestCase):
                 "FXDNA_XDNA1_PYTHON": "/p/python",
                 "FXDNA_XDNA1_JOBS": "2",
                 "FXDNA_XDNA1_LIBS": "/a:/b",
-            }
+            },
+            sys_root=tempfile.mkdtemp(),  # no NPU visible, whatever the host has
         )
         self.assertEqual(
             (cfg.tools_dir, cfg.python, cfg.jobs, cfg.lib_dirs),

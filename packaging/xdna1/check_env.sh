@@ -9,11 +9,13 @@ pass() { printf '  [ok] %s\n' "$1"; }
 echo "== XDNA1 environment check =="
 echo "kernel: $(uname -r)"
 
-# PCI device (XDNA1 = 1022:1502)
+# PCI device (XDNA1 = 1022:1502; XDNA2 = 1022:17f0, experimental)
 if command -v lspci >/dev/null 2>&1 && lspci -d 1022:1502 | grep -q .; then
   pass "PCI device 1022:1502 present"
+elif command -v lspci >/dev/null 2>&1 && lspci -d 1022:17f0 | grep -q .; then
+  warn "XDNA2 (1022:17f0): experimental and never run on hardware; set FXDNA_XDNA1_TARGET=npu2"
 else
-  warn "PCI device 1022:1502 not found (is this an XDNA1 part?)"
+  warn "no 1022:1502 or 1022:17f0 PCI device found (is this an AMD NPU part?)"
 fi
 
 # Kernel driver

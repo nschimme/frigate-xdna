@@ -794,7 +794,7 @@ def main():
             SystemExit("use the bench scripts")
         ),
         device=lambda o: from_name(
-            o.dev, n_cols=o.n_aie_cols if o.dev == "npu" else None
+            o.dev, n_cols=o.n_aie_cols if o.dev in ("npu", "npu2") else None
         ),
     )
 
