@@ -12,6 +12,7 @@ Wire protocol: JSON headers + binary payload over the socketpair
 from __future__ import annotations
 
 import itertools
+import mmap
 import os
 import subprocess
 import time
@@ -32,6 +33,38 @@ class WorkerError(Exception):
         self.code = code
 
 
+def _close_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _close_mmap(mm: mmap.mmap | None) -> None:
+    if mm is not None:
+        try:
+            mm.close()
+        except OSError:
+            pass
+
+
+def _create_shm() -> tuple[int | None, mmap.mmap | None]:
+    fd = None
+    mm = None
+    try:
+        fd = os.memfd_create("fxdna-tensor", 0)
+        os.ftruncate(fd, ipc.MAX_TENSOR_BYTES)
+        mm = mmap.mmap(
+            fd, ipc.MAX_TENSOR_BYTES, mmap.MAP_SHARED,
+            mmap.PROT_READ | mmap.PROT_WRITE)
+        return fd, mm
+    except (AttributeError, OSError):
+        _close_mmap(mm)
+        _close_fd(fd)
+        return None, None
+
+
 class NativeWorker:
     """A supervised fxdna-worker child. Synchronous, bounded, one at a time.
 
@@ -40,18 +73,22 @@ class NativeWorker:
     request's remaining budget as timeout.
     """
 
-    def __init__(self, sock, proc: subprocess.Popen, generation: int):
+    def __init__(self, sock, proc: subprocess.Popen, generation: int,
+                 shm: mmap.mmap | None = None):
         self._sock = sock
         self._proc = proc
         self._generation = generation
         self._requests = itertools.count(1)
+        self._shm = shm
+        self._shm_ready = False
         self.loaded = False
         self.stale_discarded = 0  # late replies dropped (see _exchange)
 
     @classmethod
     def spawn(cls, worker_bin: str, lib_dirs: list[str],
               xrt_root: str | None = None,
-              worker_argv: tuple[str, ...] = ()) -> NativeWorker:
+              worker_argv: tuple[str, ...] = (),
+              use_shm: bool = False) -> NativeWorker:
         """Spawn the worker with a private socketpair on an inherited fd.
 
         FlexML resolves XRT via XILINX_XRT (not just LD_LIBRARY_PATH);
@@ -64,23 +101,31 @@ class NativeWorker:
             raise WorkerError("WORKER_MISSING",
                               f"worker binary not executable: {worker_bin}")
         sup_sock, child_sock = ipc.create_socketpair()
+        shm_fd, shm_mm = _create_shm() if use_shm else (None, None)
         try:
             fdno = child_sock.fileno()
             env = {"PATH": "/usr/bin:/bin",
                    "LD_LIBRARY_PATH": ":".join(lib_dirs),
                    "XILINX_XRT": xrt_root or worker_xrt_root()}
+            pass_fds: tuple[int, ...] = (fdno,)
+            if shm_fd is not None:
+                env["FXDNA_SHM_FD"] = str(shm_fd)
+                pass_fds = (fdno, shm_fd)
             proc = subprocess.Popen(
                 [worker_bin, "--fd", str(fdno), *worker_argv],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, close_fds=True,
-                pass_fds=(fdno,), env=env)
+                pass_fds=pass_fds, env=env)
         except (OSError, ValueError) as e:
             sup_sock.close()
             child_sock.close()
+            _close_mmap(shm_mm)
+            _close_fd(shm_fd)
             raise WorkerError("WORKER_SPAWN",
                               f"worker spawn failed: {e}") from e
         child_sock.close()
-        return cls(sup_sock, proc, 0)
+        _close_fd(shm_fd)
+        return cls(sup_sock, proc, 0, shm=shm_mm)
 
     def alive(self) -> bool:
         return self._proc.poll() is None
@@ -130,6 +175,10 @@ class NativeWorker:
         if rep.get("message_type") != "STATUS" or rep.get("error_code"):
             raise WorkerError(rep.get("error_code") or "LOAD_REFUSED",
                               rep.get("error_message") or "LOAD refused")
+        self._shm_ready = bool(self._shm is not None and rep.get("shm_ready"))
+        if not self._shm_ready:
+            _close_mmap(self._shm)
+            self._shm = None
         self._generation = generation
         self.loaded = True
 
@@ -140,12 +189,25 @@ class NativeWorker:
         Raises WorkerError on transport failure, generation mismatch,
         unloaded worker, or native-reported failure (incl. DEVICE_FAULT).
         """
-        rep, out = self._exchange(
-            {"message_type": "INFER",
-             "request_id": next(self._requests),
-             "worker_generation": generation,
-             "tensor_spec": {"shape": list(shape), "dtype": "float32"}},
-            payload, timeout_s)
+        hdr = {"message_type": "INFER",
+               "request_id": next(self._requests),
+               "worker_generation": generation,
+               "tensor_spec": {"shape": list(shape), "dtype": "float32"}}
+        if (self._shm_ready and self._shm is not None
+                and len(payload) <= ipc.MAX_TENSOR_BYTES):
+            n = len(payload)
+            self._shm[:n] = payload
+            hdr["shm_length"] = n
+            try:
+                rep, out = self._exchange(hdr, b"", timeout_s)
+            except WorkerError as e:
+                if e.code == "TIMEOUT":
+                    # Do not let a subsequent request overwrite shared memory
+                    # while the slow worker may still be reading it.
+                    self._shm_ready = False
+                raise
+        else:
+            rep, out = self._exchange(hdr, payload, timeout_s)
         if rep.get("message_type") != "RESULT" or rep.get("error_code"):
             raise WorkerError(rep.get("error_code") or "INFER_REFUSED",
                               rep.get("error_message") or "INFER refused")
@@ -186,6 +248,9 @@ class NativeWorker:
                 self._proc.wait(timeout=RETIRE_GRACE_S)
         except (OSError, ValueError):
             pass
+        self._shm_ready = False
+        _close_mmap(self._shm)
+        self._shm = None
         self.loaded = False
 
     @property
