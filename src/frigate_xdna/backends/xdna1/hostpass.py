@@ -17,7 +17,7 @@ MAX_POOL_CHANNELS = 2048  # stack fast-path limit in hostpass.c
 class Map(ctypes.Structure):
     _fields_ = [
         ("base", ctypes.c_long),
-        ("pitch", ctypes.c_long),
+        ("pix", ctypes.c_long),
         ("c0", ctypes.c_long),
         ("o", ctypes.c_long),
         ("lvl", ctypes.c_int),
@@ -109,12 +109,15 @@ def _lib(path=None):
         "hp_planes",
         "hp_planes_img",
         "hp_planes_img_chw",
+        "hp_im2col_img",
+        "hp_im2col_img_chw",
         "hp_resize",
         "hp_copy",
         "hp_unpack",
     ):
         getattr(lib, fn).restype = None
     lib.hp_planes_img_chw_checked.restype = ctypes.c_int
+    lib.hp_im2col_img_chw_checked.restype = ctypes.c_int
     lib.hp_maxpool.restype = ctypes.c_int
     lib.hp_avgpool.restype = ctypes.c_int
     lib.hp_decode_dfl_heads.restype = ctypes.c_int
@@ -140,7 +143,7 @@ class HostPasses:
             r = self.P.regions[s.region]
             g = plan.geo(s.level, "shr")
             m = Map(
-                r["base"], r["pitch"], s.c0, g["O"], s.level, g["Wp"], len(s.li)
+                r["base"], r["pix"], s.c0, g["O"], s.level, g["Wp"], len(s.li)
             )
             self._maps[tensor] = m
         return m
@@ -176,8 +179,13 @@ class HostPasses:
 
     def _ensure_tmp(self, need):
         if self._tmp is None or self._tmp.size < need:
-            self._tmp = np.zeros(need, np.float32)
-            self._tmp_ptr = self._tmp.ctypes.data_as(ctypes.c_void_p)
+            # 64B-align the base handed to C: rows are w contiguous floats and a
+            # 16B-only base (plain malloc) makes every row load split cache lines.
+            buf = np.zeros(need + 16, np.float32)
+            addr = buf.ctypes.data
+            off = ((-addr) // 4) & 15
+            self._tmp = buf
+            self._tmp_ptr = ctypes.c_void_p(addr + off * 4)
 
     def _precompute(self):
         max_tmp = 0
@@ -185,7 +193,7 @@ class HostPasses:
             if st[0] != "host":
                 continue
             hp = st[1]
-            if hp.kind == "planes_img":
+            if hp.kind in ("planes_img", "im2col_img"):
                 continue
             sm = self._map(hp.src)
             if hp.kind.startswith("planes"):
@@ -256,21 +264,33 @@ class HostPasses:
 
     def run_planes_img_chw_checked(self, hp, img_chw):
         info = hp.info
+        sz = info.get("src_level", info["level"])
         if (
             img_chw.dtype != np.float32
             or not img_chw.flags["C_CONTIGUOUS"]
-            or img_chw.shape != (3, info["level"], info["level"])
+            or img_chw.shape != (3, sz, sz)
         ):
             raise ValueError(f"unexpected image tensor shape {img_chw.shape}")
-        rc = self.L.hp_planes_img_chw_checked(
-            self.ap,
-            img_chw.ctypes.data_as(ctypes.c_void_p),
-            info["level"],
-            info["E"],
-            info["O"],
-            info["level"] + 2,
-            info["pitch"],
-        )
+        if hp.kind == "im2col_img":
+            rc = self.L.hp_im2col_img_chw_checked(
+                self.ap,
+                img_chw.ctypes.data_as(ctypes.c_void_p),
+                sz,
+                info["base"],
+                info["o"],
+                info["wp"],
+                info["pitch"],
+            )
+        else:
+            rc = self.L.hp_planes_img_chw_checked(
+                self.ap,
+                img_chw.ctypes.data_as(ctypes.c_void_p),
+                info["level"],
+                info["E"],
+                info["O"],
+                info["level"] + 2,
+                info["pitch"],
+            )
         if rc != 0:
             raise ValueError("tensor contains NaN/Inf")
 
@@ -280,6 +300,37 @@ class HostPasses:
         img_chw: contiguous float32 (3, H, H) (Frigate's layout, preferred);
         img_hwc: (H, H, 3).
         """
+        if hp.kind == "im2col_img" and img_chw is not None:
+            info = hp.info
+            sz = info["src_level"]
+            assert (
+                img_chw.dtype == np.float32
+                and img_chw.flags["C_CONTIGUOUS"]
+                and img_chw.shape == (3, sz, sz)
+            )
+            self.L.hp_im2col_img_chw(
+                self.ap,
+                img_chw.ctypes.data_as(ctypes.c_void_p),
+                sz,
+                info["base"],
+                info["o"],
+                info["wp"],
+                info["pitch"],
+            )
+            return
+        if hp.kind == "im2col_img":
+            info = hp.info
+            img = np.ascontiguousarray(img_hwc, dtype=np.float32)
+            self.L.hp_im2col_img(
+                self.ap,
+                img.ctypes.data_as(ctypes.c_void_p),
+                info["src_level"],
+                info["base"],
+                info["o"],
+                info["wp"],
+                info["pitch"],
+            )
+            return
         if hp.kind == "planes_img" and img_chw is not None:
             info = hp.info
             assert (
@@ -317,6 +368,7 @@ class HostPasses:
                 self._map(hp.src),
                 info["E"],
                 info["O"],
+                info["pix"],
                 info["level"] + 2,
                 int(hp.kind == "planes_avg"),
             )

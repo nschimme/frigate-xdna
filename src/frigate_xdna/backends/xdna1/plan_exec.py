@@ -35,39 +35,39 @@ class Exec:
     def _region(self, tensor):
         s = self.P.slots[tensor]
         r = self.P.regions[s.region]
-        return r["base"], r["pitch"], s.c0, s.level, len(s.li)
+        return r["base"], r["pix"], s.c0, s.level, len(s.li)
 
     def put(self, tensor, arr):
-        """Write a logical (H, H, C) map into the tensor's slot, data pixels only."""
-        base, P, c0, lvl, w = self._region(tensor)
+        """Write a logical (H, H, C) map into the tensor's NC32HW slot."""
+        base, r_pix, c0, lvl, w = self._region(tensor)
         s = self.P.slots[tensor]
+        nc = w // 32
         g = plan.geo(lvl, plan.LAY if hasattr(plan, "LAY") else "shr")
         yy, xx = np.meshgrid(np.arange(lvl), np.arange(lvl), indexing="ij")
         pix = (g["O"] + yy * g["Wp"] + xx).reshape(-1)
-        view = strided(
-            self.arena[base:],
-            shape=(self.P.regions[s.region]["pix"], P),
-            strides=(P * 4, 4),
-        )
+        view = self.arena[
+            base + (c0 // 32) * r_pix * 32 : base + (c0 // 32 + nc) * r_pix * 32
+        ].reshape(nc, r_pix, 32)
         flat = np.zeros((lvl * lvl, w), np.float32)
         for i, ch in enumerate(s.li):
             if ch >= 0:
                 flat[:, i] = arr[:, :, ch].reshape(-1)
-        view[pix, c0 : c0 + w] = self.rnd(flat)
+        view[:, pix, :] = self.rnd(
+            flat.reshape(lvl * lvl, nc, 32).transpose(1, 0, 2)
+        )
 
     def get(self, tensor, stored=False):
-        """Read the tensor's data pixels back: logical (H, H, C) or stored map."""
-        base, P, c0, lvl, w = self._region(tensor)
+        """Read the tensor's data pixels back from NC32HW: logical or stored map."""
+        base, r_pix, c0, lvl, w = self._region(tensor)
         s = self.P.slots[tensor]
+        nc = w // 32
         g = plan.geo(lvl, "shr")
         yy, xx = np.meshgrid(np.arange(lvl), np.arange(lvl), indexing="ij")
         pix = (g["O"] + yy * g["Wp"] + xx).reshape(-1)
-        view = strided(
-            self.arena[base:],
-            shape=(self.P.regions[s.region]["pix"], P),
-            strides=(P * 4, 4),
-        )
-        st = view[pix, c0 : c0 + w].reshape(lvl, lvl, w)
+        view = self.arena[
+            base + (c0 // 32) * r_pix * 32 : base + (c0 // 32 + nc) * r_pix * 32
+        ].reshape(nc, r_pix, 32)
+        st = view[:, pix, :].transpose(1, 0, 2).reshape(lvl, lvl, w)
         if stored:
             return st
         out = np.zeros((lvl, lvl, s.C), np.float32)
@@ -91,6 +91,7 @@ class Exec:
             st = full
         Wp_in = H + 2
         w = st.shape[2]
+        nc = w // 32
         pad = np.zeros((H + 2, Wp_in, w), np.float32)
         pad[1 : 1 + src_h, 1 : 1 + src_h] = st
         E = np.zeros((info["pix"], w), np.float32)
@@ -99,8 +100,32 @@ class Exec:
             E[k * Wp_in : (k + 1) * Wp_in] = pad[2 * k + 1]
         for k in range(1, H // 2 + 1):
             Op[k * Wp_in : (k + 1) * Wp_in] = pad[2 * k]
-        self.arena[info["E"] : info["E"] + E.size] = E.reshape(-1)
-        self.arena[info["O"] : info["O"] + Op.size] = Op.reshape(-1)
+        e_nc = E.reshape(info["pix"], nc, 32).transpose(1, 0, 2).reshape(-1)
+        o_nc = Op.reshape(info["pix"], nc, 32).transpose(1, 0, 2).reshape(-1)
+        self.arena[info["E"] : info["E"] + E.size] = e_nc
+        self.arena[info["O"] : info["O"] + Op.size] = o_nc
+
+    def im2col_img(self, hp):
+        """Layer 0's input: (H, H, 3) image packed 3x3 stride-2 pad-1 into 32-pitch."""
+        info = hp.info
+        H = info["src_level"]
+        Ho = info["level"]
+        img = self.rnd(self.img)
+        pad = np.zeros((H + 2, H + 2, 3), np.float32)
+        pad[1:-1, 1:-1] = img
+        cols = np.zeros((Ho, Ho, 32), np.float32)
+        for dy in range(3):
+            for dx in range(3):
+                k = (dy * 3 + dx) * 3
+                cols[:, :, k : k + 3] = pad[dy : dy + H : 2, dx : dx + H : 2]
+        view = strided(
+            self.arena[info["base"] :],
+            shape=(info["pix"], info["pitch"]),
+            strides=(info["pitch"] * 4, 4),
+        )
+        yy, xx = np.meshgrid(np.arange(Ho), np.arange(Ho), indexing="ij")
+        pix = (info["o"] + yy * info["wp"] + xx).reshape(-1)
+        view[pix] = cols.reshape(-1, 32)
 
     def planes_img(self, hp):
         """Layer 0's input: (H, H, 3) image in row-parity planes, 32-pitch."""
@@ -149,82 +174,130 @@ class Exec:
         self.put(hp.dst, out)
 
     # -- one NPU layer -----------------------------------------------------------------
-    def layer(self, layer_obj):
-        sp, m = layer_obj.spec, self.m
-        L = plan.layer_geo(sp, m)
-        rows_per = 4 * m
-        Wm = plan.pack_weights(
-            sp.kind, layer_obj.w, layer_obj.b, sp.Cin, sp.N, as_float=True
-        )
-        Wm = Wm if self.fp32 else plan.bf16(Wm)
-        Wm_flat = Wm.reshape(-1)
-        g, n_groups, sched = plan.col_schedule(sp, m, 32, 4)
-        for col, (gr, lc, rn_col, my_m_blks) in enumerate(sched):
-            if my_m_blks == 0:
-                continue
-            b_off, b_sizes, b_strides = plan.b_walk(sp, lc, g, rn_col, 32, 32)
-            bv = strided(
-                Wm_flat[b_off - sp.w_off :],
-                shape=b_sizes,
-                strides=tuple(x * 4 for x in b_strides),
-            )
-            bv = np.array(bv)
-            if bv.ndim == 3:
-                bv = bv[None]  # (rn_col, k_tiles, 32, 32)
-            # Reassemble per-column B tiles into (sp.K + 32, rn_col * 32)
-            B_col = (
-                bv.transpose(1, 2, 0, 3)
-                .reshape(sp.K + 32, rn_col * 32)
-            )
-            W_col = B_col[: sp.K].astype(np.float64)
-            bias_col = B_col[sp.K].astype(np.float64)
-            for mb_idx in range(my_m_blks):
-                mb = gr + mb_idx * n_groups
-                parts = []
-                for off, sizes, strides in plan.a_walks(sp, m, mb, rows_per, rn_col):
-                    v = strided(
+    def _a_block(self, sp, mb, rows_per):
+        """A of one row group as the cores see it: (rows_per, K), tiles in the order
+        the core reads them (matching `plan.pack_weights_grouped`)."""
+        m = self.m
+        n_chunks = sp.Cin // 32
+
+        def read_half(half_idx):
+            walks = plan.a_walks_half(sp, m, mb, half_idx)
+            arrs = [
+                np.array(
+                    strided(
                         self.arena[off:],
                         shape=sizes,
                         strides=tuple(x * 4 for x in strides),
                     )
-                    if sp.kind == "p":
-                        src_v = v[0] if len(sizes) == 4 else v
-                        parts.append(
-                            np.array(src_v).transpose(1, 0, 2).reshape(rows_per, -1)
-                        )
-                    else:
-                        parts.append(
-                            np.array(v).transpose(2, 0, 1, 3).reshape(rows_per, -1)
-                        )
-                A_blk = (
-                    np.concatenate(parts, axis=1) if sp.kind != "p" else parts[0]
                 )
-                acc = (
-                    A_blk.astype(np.float64) @ W_col + bias_col[None, :]
-                ).astype(np.float32)
-                out = self.silu(acc) if sp.mode else acc
-                out = self.rnd(out)
+                for off, sizes, strides in walks
+            ]
+            if n_chunks > 1 and arrs[0].shape[0] == 1:
+                arrs = [
+                    np.concatenate(arrs[i : i + n_chunks], axis=0)
+                    for i in range(0, len(arrs), n_chunks)
+                ]
+            return arrs
+
+        strips = [
+            np.concatenate([h0, h1], axis=1)
+            for h0, h1 in zip(read_half(0), read_half(1))
+        ]
+        if sp.kind == "t":
+            parts = [
+                strip[chunk, :, dx : dx + m].reshape(rows_per, 32)
+                for strip in strips
+                for chunk in range(strip.shape[0])
+                for dx in range(plan.DX_WINDOWS)
+            ]
+        elif sp.kind == "s":
+            # walks alternate (parity=0 even, parity=1 odd) for each dy in 0..2
+            parts = []
+            for idx, strip in enumerate(strips):
+                dxs = (0, 1) if idx % 2 == 0 else (0,)
+                for chunk in range(strip.shape[0]):
+                    for dx in dxs:
+                        parts.append(strip[chunk, :, dx : dx + m].reshape(rows_per, 32))
+        else:
+            parts = [
+                strip[chunk, :, :m].reshape(rows_per, 32)
+                for strip in strips
+                for chunk in range(strip.shape[0])
+            ]
+        return np.concatenate(parts, axis=1)
+
+    def layer(self, layer_obj):
+        sp, m = layer_obj.spec, self.m
+        L = plan.layer_geo(sp, m)
+        rows_per = 4 * m
+        Wm_flat = plan.pack_weights_grouped(
+            sp, layer_obj.w, layer_obj.b, m, as_float=True
+        )
+        Wm_flat = Wm_flat if self.fp32 else plan.bf16(Wm_flat)
+        g, n_groups, sched, _pp = plan.pair_schedule(sp, m, 32, 4)
+        for col, (gr, lc, rn_col, my_m_blks) in enumerate(sched):
+            if my_m_blks == 0 or rn_col == 0:
+                continue
+            n_passes = -(-rn_col // plan.MAX_RN)
+            pass_weights = []
+            for a_pass in range(n_passes):
+                rn_p = min(plan.MAX_RN, rn_col - a_pass * plan.MAX_RN)
+                b_off, b_sizes, b_strides = plan.b_walk_pass(
+                    sp, lc, g, rn_col, a_pass, 32, 32
+                )
+                bv = np.array(
+                    strided(
+                        Wm_flat[b_off - sp.w_off :],
+                        shape=b_sizes,
+                        strides=tuple(x * 4 for x in b_strides),
+                    )
+                )
+                B_pass = plan.unpack_pass_weights(sp, bv, rn_p, 32, 32)
+                pass_weights.append(
+                    (
+                        rn_p,
+                        B_pass[: sp.K].astype(np.float64),
+                        B_pass[sp.K].astype(np.float64),
+                    )
+                )
+            for mb_idx in range(my_m_blks):
+                mb = gr + mb_idx * n_groups
+                A_blk = self._a_block(sp, mb, rows_per)
                 r0 = mb * rows_per
                 r = np.arange(r0, r0 + rows_per)
                 c = r % L["Wp"]
-                out[~((c >= L["clo"]) & (c <= L["chi"]) & (r < L["hwp"]))] = 0
-                c_off, c_sizes, c_strides = plan.c_walk_col(
-                    sp, m, mb, lc, g, rn_col, 32
-                )
-                dst = strided(
-                    self.arena[c_off:],
-                    shape=c_sizes,
-                    strides=tuple(x * 4 for x in c_strides),
-                )
-                if rn_col == 1:
-                    dst[...] = out
-                else:
-                    dst[...] = np.stack(
-                        [
-                            out[:, j * 32 : (j + 1) * 32]
-                            for j in range(rn_col)
-                        ]
+                valid = (c >= L["clo"]) & (c <= L["chi"]) & (r < L["hwp"])
+                for a_pass, (rn_p, W_pass, bias_pass) in enumerate(pass_weights):
+                    acc = (
+                        A_blk.astype(np.float64) @ W_pass + bias_pass[None, :]
+                    ).astype(np.float32)
+                    out = self.silu(acc) if sp.mode else acc
+                    out = self.rnd(out)
+                    out[~valid] = 0
+                    cws = plan.c_walks_pass(
+                        sp, m, mb, lc, g, rn_col, a_pass, 32
                     )
+                    if len(cws) == 1:
+                        c_off, c_sizes, c_strides = cws[0]
+                        dst = strided(
+                            self.arena[c_off:],
+                            shape=c_sizes,
+                            strides=tuple(x * 4 for x in c_strides),
+                        )
+                        if rn_p == 1:
+                            dst[...] = out
+                        else:
+                            dst[...] = np.stack(
+                                [out[:, j * 32 : (j + 1) * 32] for j in range(rn_p)]
+                            )
+                    else:
+                        for j, (c_off, c_sizes, c_strides) in enumerate(cws):
+                            dst = strided(
+                                self.arena[c_off:],
+                                shape=c_sizes,
+                                strides=tuple(x * 4 for x in c_strides),
+                            )
+                            dst[...] = out[:, j * 32 : (j + 1) * 32]
 
     def layer0(self, img_hwc):
         d = self.P.layer0
@@ -252,7 +325,9 @@ class Exec:
                 continue
             if st[0] == "host":
                 hp = st[1]
-                if hp.kind == "planes_img":
+                if hp.kind == "im2col_img":
+                    self.im2col_img(hp)
+                elif hp.kind == "planes_img":
                     self.planes_img(hp)
                 elif hp.kind.startswith("planes"):
                     self.planes(hp)

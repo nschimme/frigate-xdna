@@ -83,6 +83,8 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M):
         str(args["sink"]),
         "-m",
         str(m),
+        "--segments",
+        args["segments"],
         "--segment",
         f"{a}:{b}",
         f"--xclbin-path={xb}",
