@@ -172,6 +172,7 @@ worker is soak-tested and changing it needs renewed binary review). The XDNA1 si
 |---|---|---|
 | `FXDNA_BACKEND` | vendor | `xdna1` selects this backend (the image sets it; typos are refused) |
 | `FXDNA_XDNA1_PYTHON` | running interpreter | interpreter with mlir-aie, llvm-aie, onnx (compile only) |
+| `FXDNA_XDNA1_TARGET` | from the PCI id | `npu` or `npu2`; an XDNA2 NPU needs `npu2` set explicitly (experimental) |
 | `FXDNA_XDNA1_JOBS` | 4 | parallel instruction-stream builds |
 | `FXDNA_XDNA1_LIBS`, `FXDNA_XDNA1_XRT_ROOT` | `/usr/lib/x86_64-linux-gnu`, `/usr` | XRT locations for the worker |
 

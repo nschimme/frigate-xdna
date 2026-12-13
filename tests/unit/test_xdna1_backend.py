@@ -146,6 +146,15 @@ class TestRuntimeReport(unittest.TestCase):
 
 
 class TestSupervisorSelection(unittest.TestCase):
+    def setUp(self):
+        # These build a real Supervisor: pin the target so the host's NPU (and a
+        # developer's own setting) cannot change the outcome.
+        from unittest import mock
+
+        patch = mock.patch.dict(os.environ, {"FXDNA_XDNA1_TARGET": "npu"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_env_selects_the_backend_and_its_cache_identity(self):
         from frigate_xdna.config import load_config
         from frigate_xdna.supervisor import Supervisor
