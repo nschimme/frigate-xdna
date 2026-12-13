@@ -18,6 +18,8 @@ design, so no configuration passes through environ):
   --sleep S           sleep S seconds before each INFER reply
   --sleep-once S      sleep S seconds before the FIRST INFER reply only
   --frame rid         result bytes are the request id (low byte), to tell replies apart
+  --shm               accept FXDNA_SHM_FD shared memory INFER payloads
+  --expect-byte B     with --shm, require first payload byte == B (else INVALID_TENSOR)
   --exit N            exit(N) immediately (death simulation)
   --die-on infer|load
                       os._exit(1) on that message (crash simulation)
@@ -100,8 +102,17 @@ def main():
     sleep_s = float(parse_arg(sys.argv, "--sleep", "0") or 0)
     sleep_once = float(parse_arg(sys.argv, "--sleep-once", "0") or 0)
     die_on = parse_arg(sys.argv, "--die-on", "") or ""
+    use_shm = parse_arg(sys.argv, "--shm", None) is not None
+    expect_byte = parse_arg(sys.argv, "--expect-byte", None)
     ignore_shutdown = parse_arg(sys.argv, "--ignore-shutdown",
                                 None) is not None
+    shm_mm = None
+    if use_shm and os.environ.get("FXDNA_SHM_FD"):
+        import mmap as _mmap
+        sfd = int(os.environ["FXDNA_SHM_FD"])
+        shm_mm = _mmap.mmap(sfd, 16 * 1024 * 1024, _mmap.MAP_SHARED,
+                            _mmap.PROT_READ)
+        os.close(sfd)
     early_exit = parse_arg(sys.argv, "--exit")
     if early_exit is not None:
         sys.exit(int(early_exit))
@@ -114,7 +125,9 @@ def main():
         header = json.loads(recv_exact(sock, hlen).decode())
         payload_len = int(header.get("payload_length", 0))
         if payload_len:
-            recv_exact(sock, payload_len)
+            data = recv_exact(sock, payload_len)
+        else:
+            data = b""
         mt = header.get("message_type")
         rid = header.get("request_id", 0)
         if mt == "SHUTDOWN":
@@ -128,10 +141,12 @@ def main():
                     pass
                 time.sleep(60)
                 continue
-            send(sock, {"protocol_version": 1, "message_type": "STATUS",
-                        "request_id": rid,
-                        "worker_generation": generation,
-                        "payload_length": 0})
+            rep = {"protocol_version": 1, "message_type": "STATUS",
+                   "request_id": rid, "worker_generation": generation,
+                   "payload_length": 0}
+            if shm_mm is not None:
+                rep["shm_ready"] = True
+            send(sock, rep)
             break
         if die_on == mt.lower():
             os._exit(1)
@@ -146,10 +161,12 @@ def main():
                 continue
             generation = int(header.get("worker_generation", 0))
             loaded = True
-            send(sock, {"protocol_version": 1, "message_type": "STATUS",
-                        "request_id": rid,
-                        "worker_generation": generation,
-                        "payload_length": 0})
+            rep = {"protocol_version": 1, "message_type": "STATUS",
+                   "request_id": rid, "worker_generation": generation,
+                   "payload_length": 0}
+            if shm_mm is not None:
+                rep["shm_ready"] = True
+            send(sock, rep)
             continue
         if mt == "STATUS":
             rep = {"protocol_version": 1, "message_type": "STATUS",
@@ -185,6 +202,29 @@ def main():
                             "error_message": "fake refuse",
                             "payload_length": RESULT_BYTES},
                      b"\x00" * RESULT_BYTES)
+                continue
+            if "shm_length" in header:
+                if shm_mm is None or payload_len != 0:
+                    send(sock, {"protocol_version": 1,
+                                "message_type": "RESULT", "request_id": rid,
+                                "worker_generation": generation,
+                                "error_code": "INVALID_TENSOR",
+                                "error_message": "bad shm infer",
+                                "payload_length": 0})
+                    continue
+                slen = int(header["shm_length"])
+                tensor_bytes = bytes(shm_mm[:slen])
+            else:
+                tensor_bytes = data
+            if expect_byte is not None and (
+                not tensor_bytes or tensor_bytes[0] != int(expect_byte)
+            ):
+                send(sock, {"protocol_version": 1,
+                            "message_type": "RESULT", "request_id": rid,
+                            "worker_generation": generation,
+                            "error_code": "INVALID_TENSOR",
+                            "error_message": "byte mismatch",
+                            "payload_length": 0})
                 continue
             body = (bytes([rid & 0xFF]) * RESULT_BYTES
                     if frame_kind == "rid" else frame_bytes(frame_kind))

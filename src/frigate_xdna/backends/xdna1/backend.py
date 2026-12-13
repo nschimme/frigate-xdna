@@ -35,4 +35,4 @@ class Xdna1Backend:
     def spawn_worker(self, worker_bin: str):
         return _native.NativeWorker.spawn(
             worker_bin, list(self.config.lib_dirs),
-            xrt_root=self.config.xrt_root)
+            xrt_root=self.config.xrt_root, use_shm=True)

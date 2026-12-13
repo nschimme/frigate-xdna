@@ -21,8 +21,8 @@ FIXTURE = os.path.join(os.path.dirname(__file__), "..", "fixtures",
                        "fake_worker.py")
 
 
-def spawn(*argv):
-    return NativeWorker.spawn(FIXTURE, [], worker_argv=argv)
+def spawn(*argv, use_shm: bool = False):
+    return NativeWorker.spawn(FIXTURE, [], worker_argv=argv, use_shm=use_shm)
 
 
 class TestNativeWorker(unittest.TestCase):
@@ -40,8 +40,11 @@ class TestNativeWorker(unittest.TestCase):
         w = spawn()
         try:
             self.assertTrue(w.alive())
+            self.assertIsNone(w._shm)
             w.load("/tmp/x.rai", 7, "srv", 3)
             self.assertTrue(w.loaded)
+            self.assertFalse(w._shm_ready)
+            self.assertIsNone(w._shm)
             self.assertEqual(w.generation, 7)
             out = w.infer(b"\x00" * 48, [1, 3, 2, 2], 7, timeout_s=10.0)
             self.assertEqual(len(out), RESULT_BYTES)
@@ -49,6 +52,47 @@ class TestNativeWorker(unittest.TestCase):
         finally:
             w.retire()
         self.assertFalse(w.loaded)
+
+    def test_shm_fallback_when_worker_does_not_advertise_ready(self):
+        w = spawn(use_shm=True)
+        try:
+            self.assertIsNotNone(w._shm)
+            w.load("/tmp/x.rai", 7, "srv", 3)
+            self.assertFalse(w._shm_ready)
+            self.assertIsNone(w._shm)
+            out = w.infer(b"\x00" * 48, [1, 3, 2, 2], 7, timeout_s=10.0)
+            self.assertEqual(out, b"\x01" * RESULT_BYTES)
+        finally:
+            w.retire()
+
+    def test_shm_load_and_infer_roundtrip(self):
+        w = spawn("--shm", "--expect-byte", "42", use_shm=True)
+        try:
+            w.load("/tmp/x.rai", 3, "srv", 3)
+            self.assertTrue(w._shm_ready)
+            self.assertIsNotNone(w._shm)
+            out = w.infer(bytes([42]) + b"\x00" * 47, [1, 3, 2, 2], 3, timeout_s=10.0)
+            self.assertEqual(out, b"\x01" * RESULT_BYTES)
+        finally:
+            w.retire()
+        self.assertFalse(w._shm_ready)
+        self.assertIsNone(w._shm)
+
+    def test_shm_disabled_after_timeout(self):
+        w = spawn("--shm", "--sleep-once", "0.6",
+                  "--expect-byte", "42", "--frame", "rid", use_shm=True)
+        payload = bytes([42]) + b"\x00" * 47
+        try:
+            w.load("/tmp/x.rai", 1, "srv", 3)
+            self.assertTrue(w._shm_ready)
+            with self.assertRaises(WorkerError) as ctx:
+                w.infer(payload, [1, 3, 2, 2], 1, timeout_s=0.2)
+            self.assertEqual(ctx.exception.code, "TIMEOUT")
+            self.assertFalse(w._shm_ready)
+            out = w.infer(payload, [1, 3, 2, 2], 1, timeout_s=10.0)
+            self.assertEqual(out, bytes([3]) * RESULT_BYTES)
+        finally:
+            w.retire()
 
     def test_late_reply_is_never_delivered_to_the_next_request(self):
         # A request that times out keeps the worker (one slow request is not
