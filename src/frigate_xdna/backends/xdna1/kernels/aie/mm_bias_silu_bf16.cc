@@ -30,6 +30,21 @@ static inline unsigned group_row_mask16(int32_t &r, int32_t &c, int32_t wp, int3
   return m16;
 }
 
+// tanh of n_vec x 16 bf16 lanes. AIE2 reads a table; AIE2P (XDNA2) has a native tanh and
+// no lut_map_bf16. The AIE2P path is untuned and has never run on hardware.
+static inline void tanh_pass(bfloat16 *__restrict in, bfloat16 *__restrict out,
+                             int n_vec) {
+#if __AIE_ARCH__ == 21
+  for (int i = 0; i < n_vec; i++)
+    aie::store_v(out + i * 16, tanh_bf16_v16(aie::accum<accfloat, 16>(
+                                   aie::load_v<16>(in + i * 16))));
+#else
+  lut_map_bf16<4, true>(in, out, n_vec * 16, [](aie::vector<bfloat16, 16> xh) {
+    return tanh_lut_bf16(xh);
+  });
+#endif
+}
+
 extern "C" {
 
 // acc: rows x 32 f32 in 4x4 micro-tile order; btile: 32x32 bf16 bias tile in the matmul's B micro-tile order (row 0 =
@@ -122,9 +137,7 @@ void mm_bias_silu_bf16(const float *__restrict acc,
                      aie::mul(xb, half).template to_vector<bfloat16>());
       }
       // Pass 2: batched LUT tanh(xh) from out_blk -> t_buf (4 vectors/trip overlapped)
-      lut_map_bf16<4, true>(
-          out_blk, t_buf, n_vec * 16,
-          [](aie::vector<bfloat16, 16> xh) { return tanh_lut_bf16(xh); });
+      tanh_pass(out_blk, t_buf, n_vec);
       // Pass 3: sig = 0.5 + 0.5*t, y = select(0, xb * sig, mk) -> out_blk
       for (int k = 0; k < g_cnt; k++) {
         const unsigned m16 = masks[k];

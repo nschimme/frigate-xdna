@@ -35,7 +35,6 @@ import argparse
 from pathlib import Path
 
 import aie.iron as iron
-import aie.iron.kernels as kernels
 import numpy as np
 from aie.extras import types as T
 from aie.extras.dialects import arith
@@ -100,8 +99,6 @@ def unified(
     n: CompileTime[int],
     n_aie_cols: CompileTime[int],
     a_shims: CompileTime[int] = 4,
-    emulate_bf16_mmul_with_bfp16: CompileTime[bool] = False,
-    use_chess: CompileTime[bool] = False,
 ):
     """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p').
 
@@ -122,23 +119,12 @@ def unified(
     A_elems0 = int(np.prod(np_ndarray_type_get_shape(A)))
     W_elems = int(np.prod(np_ndarray_type_get_shape(W)))
     ACT_elems = int(np.prod(np_ndarray_type_get_shape(ACT)))
-    matmul_meta = kernels.mm(
-        dim_m=m,
-        dim_k=k,
-        dim_n=n,
-        input_dtype=dtype_in,
-        output_dtype=np.float32,
-        b_col_maj=False,
-        c_col_maj=False,
-        use_chess=use_chess,
-        emulate_bf16_mmul_with_bfp16=emulate_bf16_mmul_with_bfp16,
-        vectorized=True,
-    )
     from aie.iron.kernels._common import (
         _kernel_source,
         _make_extern,
         _runtime_lib_include,
     )
+    from aie.iron.kernels.linalg import mm_stream_dims
 
     _lut = _kernel_source("common/lut_kernel.cc")
     _a_ty = np.ndarray[(plan_mod.strip_pixels(m) * k,), np.dtype[dtype_in]]
@@ -192,8 +178,8 @@ def unified(
             f"-I{_lut.parent.parent}",
         ],
     )
-    r, s, t = matmul_meta.mac_dims
-    dims = matmul_meta.stream_dims
+    r, s, t = plan_mod.MMUL
+    dims = mm_stream_dims(m, k, n, plan_mod.MMUL)
     assert m % r == 0 and k % s == 0 and n % t == 0
     dev = iron.get_current_device()
     assert dev is not None
@@ -833,7 +819,7 @@ def main():
             SystemExit("use the bench scripts")
         ),
         device=lambda o: from_name(
-            o.dev, n_cols=o.n_aie_cols if o.dev == "npu" else None
+            o.dev, n_cols=o.n_aie_cols if o.dev in ("npu", "npu2") else None
         ),
     )
 

@@ -352,6 +352,9 @@ def unpack_pass_weights(sp, bv, rn_p, k=32, n=32):
     )
 
 
+# (r, s, t) bf16 micro-tile the AIE kernels are written for. The DMA reorders that
+# feed them must use this, not the device's default (AIE2P reports 4x8x8).
+MMUL = (4, 8, 4)
 HDR_STRIDE = 13  # int32 parameters per layer in a segment header tile
 HDR_SLOTS = (512 - 2) // HDR_STRIDE  # 39 layers fit in one 32x32 bf16 B tile
 MAX_SHIM_STRIDE = 1 << 21  # 2^20 32-bit words (2,097,152 bf16 elements) on XDNA1
@@ -406,9 +409,10 @@ def pack_seg_headers(
                     hdr[base + 12] = (
                         pair_passes[col // 2] if n_cols == 4 else pair_passes[col]
                     )
+                _r, s, t = MMUL
                 u16 = (
                     hdr.view(np.uint16)
-                    .reshape(k // 8, n // 4, 8, 4)
+                    .reshape(k // s, n // t, s, t)
                     .transpose(0, 2, 1, 3)
                     .reshape(k * n)
                 )
