@@ -34,7 +34,7 @@ but nothing is published.
   Do **not** install AMD's `xrt_plugin*-amdxdna.deb`: it builds a DKMS module and installs
   firmware on the host.
 - Models are compiled by this repository's planner and kernels
-  (`src/frigate_xdna/backends/xdna1`), bf16 with fp32 accumulation. A compile takes 10-80 s,
+  (`src/frigate_xdna/backends/xdna1`), bf16 with fp32 accumulation. A compile takes 8-40 s,
   CPU only, and never opens the NPU.
 - Work that stays on the CPU by design: image-to-plane split (with NaN/Inf check), max-pool
   and resize (`hostpass.c`), and the DFL detect head with NMS.
@@ -135,7 +135,7 @@ Frigate can also upload the model over ZMQ (the handshake), which prepares and l
 ## Behaviour to know
 
 - **Idle wake-up:** the NPU autosuspends after about 5 s idle; the first request after that
-  takes 175-830 ms depending on the model, against Frigate's 200 ms default timeout. Keeping
+  takes 128-441 ms depending on the model, against Frigate's 200 ms default timeout. Keeping
   it awake (`echo on` into the NPU's `power/control`, as root) trades idle power for latency.
 - **One NPU context at a time:** switching models retires the worker first; no hot swap.
 - **A hung NPU is a fault, not a retry:** every dispatch waits at most 5 s; on expiry the
