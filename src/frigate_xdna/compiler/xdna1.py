@@ -22,18 +22,15 @@ from dataclasses import dataclass, field
 
 from ..config import DEFAULT_DEVICE
 from ..errors import INVALID_ARGS, NOT_READY, FxdnaError
+from ..npu_profiles import PROFILES
 from ..observability.host_info import npu_pci_id
 
 BACKEND_ID = "xdna1-bf16-v1"
 RECIPE_ID = "xdna1-bf16-v1"
-TARGET_PROFILE = "xdna1-aie2-phoenix-npu1-4col"
-ARTIFACT_COMPAT_ID = "xdna1-artifact-v2"
 # mlir-aie device name -> (target profile, artifact compat id). Both are hashed into the
 # compile key, so the two generations never share a cached artifact.
-TARGETS = {
-    "npu": (TARGET_PROFILE, ARTIFACT_COMPAT_ID),
-    "npu2": ("xdna2-aie2p-npu2-4col", "xdna2-artifact-v2"),
-}
+TARGETS = {d: (p.target_profile, p.compat_id) for d, p in PROFILES.items()}
+TARGET_PROFILE, ARTIFACT_COMPAT_ID = TARGETS["npu"]
 PCI_XDNA1 = "1022:1502"
 PCI_XDNA2 = "1022:17f0"
 TARGET_ENV = "FXDNA_XDNA1_TARGET"

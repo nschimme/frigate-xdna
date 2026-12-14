@@ -639,6 +639,14 @@ class TestCheckStream(unittest.TestCase):
             sb.await_task(tid)
         self.assertEqual(self._check(P, (0, 1), sb.finish()), [])
 
+    def test_device_profiles_npu_and_npu2(self):
+        P = _make_plan([_spec("p", H=8, Cin=32, N=64)])
+        seq = _emit_segment(P, (0, 1))
+        self.assertEqual(self._check(P, (0, 1), seq, device="npu1"), [])
+        self.assertEqual(self._check(P, (0, 1), seq, device="npu2_4col"), [])
+        errs = self._check(P, (0, 1), seq, device="npu9")
+        self.assertTrue(any("no device profile" in e for e in errs), errs)
+
     def test_main_requires_exact_plan_segment_dirs(self):
         # Finding 5: non-seg<a>_<b> dirs do not count as checked segments.
         work = tempfile.mkdtemp()

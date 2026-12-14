@@ -23,6 +23,7 @@ import time
 import numpy as np
 import onnx
 
+from ... import npu_profiles
 from . import make_artifact, plan_model
 
 # Builds of one plan differ only in xclbin build metadata (timestamps / UUIDs,
@@ -42,6 +43,7 @@ def identity():
         "plan_io.py",
         "make_artifact.py",
         "compile_model.py",
+        "../../npu_profiles.py",
         "kernels/unified_gen.py",
     ]
     kdir = os.path.join(HERE, "kernels", "aie")
@@ -73,6 +75,8 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M, dev="npu"):
         "frigate_xdna.backends.xdna1.kernels.unified_gen",
         "--dev",
         dev,
+        "--n-aie-cols",
+        str(npu_profiles.profile(dev).cols),
         "--layers",
         args["layers"],
         "--a-elems",
@@ -111,8 +115,10 @@ def build_stream(args, seg, workdir, m=plan_model.DEFAULT_TILE_M, dev="npu"):
 
 
 def main(src, workdir, out, jobs=4, dev="npu"):
-    if dev not in ("npu", "npu2"):
-        raise SystemExit(f"DEVICE must be npu or npu2, got {dev!r}")
+    try:
+        npu_profiles.profile(dev)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
     os.makedirs(workdir, exist_ok=True)
     t0 = time.time()
     m = plan_model.DEFAULT_TILE_M

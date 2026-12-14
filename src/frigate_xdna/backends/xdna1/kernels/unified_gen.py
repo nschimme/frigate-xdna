@@ -57,6 +57,7 @@ from aie.iron.device import from_name
 from aie.utils.hostruntime.argparse import add_compile_args
 from aie.utils.hostruntime.cli import run_design_cli
 
+from .... import npu_profiles
 from .. import plan as plan_mod
 from .. import plan_model as plan_model_mod
 
@@ -647,6 +648,7 @@ def unified(
     n: CompileTime[int],
     n_aie_cols: CompileTime[int],
     a_shims: CompileTime[int] = 4,
+    target: CompileTime[str] = "npu",
 ):
     """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p').
 
@@ -670,12 +672,14 @@ def unified(
     w_elems = int(np.prod(np_ndarray_type_get_shape(W)))
     act_elems = int(np.prod(np_ndarray_type_get_shape(ACT)))
     from aie.iron.kernels.linalg import mm_stream_dims
+
+    prof = npu_profiles.profile(target)
     strip = plan_mod.strip_pixels(m)
     mm_dx, mm_dx2, mm_dx3, epi, copy_hdr = _make_kernels(
         m, k, n, strip, dtype_in, dtype_out
     )
-    r, s, t = plan_mod.MMUL
-    dims = mm_stream_dims(m, k, n, plan_mod.MMUL)
+    r, s, t = prof.mmul
+    dims = mm_stream_dims(m, k, n, prof.mmul)
     assert m % r == 0 and k % s == 0 and n % t == 0
     assert iron.get_current_device() is not None
     for sp in specs:
@@ -731,9 +735,9 @@ def unified(
     )
 
     def sequence(a_buf, w_buf, act_buf, a_hs, b_hs, c_hs):
-        max_inflight_bds = 14
-        max_bc_queued = 3
-        queue_depth = 4  # shim DMA task queue: one step alone may fill it
+        max_inflight_bds = prof.max_inflight_bds
+        max_bc_queued = prof.max_bc_queued
+        queue_depth = prof.queue_depth  # one step alone may fill the whole queue
         limits = (max_inflight_bds, max_bc_queued, queue_depth)
         bufs = (a_buf, w_buf, act_buf, a_elems0, w_elems, act_elems)
         hs = (a_hs, b_hs, c_hs)
@@ -794,6 +798,7 @@ def _compile_kwargs(opts):
         k=opts.k,
         n=opts.n,
         n_aie_cols=opts.n_aie_cols,
+        target=opts.dev,
     )
 
 

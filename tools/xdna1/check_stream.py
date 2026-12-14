@@ -32,7 +32,6 @@ import sys
 from collections import deque
 
 K, N = 32, 32  # the k and n tile widths unified_gen asserts
-QUEUE_DEPTH = 4
 ARG_A, ARG_W, ARG_ACT = 0, 1, 2  # runtime sequence arguments (A, W, ACT)
 SEG_DIR = re.compile(r"^seg(\d+)_(\d+)$")
 DESIGN_PRJ = "design.prj"
@@ -78,8 +77,9 @@ def _backend():
         )
         sys.path.insert(0, src)
         from frigate_xdna.backends.xdna1 import plan
+    from frigate_xdna import npu_profiles
 
-    return plan
+    return plan, npu_profiles
 
 
 # ---------------------------------------------------------------------------------
@@ -157,6 +157,14 @@ class Topology:
         if name not in self.fifos:
             raise StreamError(f"aie.mlir declares no FIFO {name}")
         return self.fifos[name][1]
+
+
+def profile_key(device):
+    if device.startswith("npu2"):
+        return "npu2"
+    if device.startswith("npu1") or device == "npu":
+        return "npu"
+    raise StreamError(f"no device profile for aie.device({device})")
 
 
 # ---------------------------------------------------------------------------------
@@ -416,7 +424,7 @@ def _object_offsets(off, length, sizes, strides, rep, obj):
 
 class Simulation:
     def __init__(self, topo, plan_obj, seg, queue_depth):
-        plan = _backend()
+        plan, _ = _backend()
         self.plan, self.plan_obj, self.seg = plan, plan_obj, seg
         self.queue_depth = queue_depth
         self.errors = []
@@ -835,14 +843,15 @@ def _read_sequence_body(prj_root):
 
 def check(prj, plan_obj, seg):
     """Problems found in the compiled segment `seg` under `prj` (a design.prj)."""
-    _backend()
+    _plan, npu_profiles = _backend()
     prj_root = os.path.realpath(prj)
     try:
         body = _read_sequence_body(prj_root)
         aie_path = _safe_subpath(prj_root, AIE_MLIR)
         with open(aie_path) as f:
             topo = Topology(f.read())
-        sim = Simulation(topo, plan_obj, seg, QUEUE_DEPTH)
+        prof = npu_profiles.profile(profile_key(topo.device))
+        sim = Simulation(topo, plan_obj, seg, prof.queue_depth)
     except (StreamError, OSError, ValueError) as exc:
         return [str(exc)]
     errors = sim.errors

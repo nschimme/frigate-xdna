@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+from frigate_xdna import npu_profiles
 from frigate_xdna.backends.xdna1 import plan
 
 
@@ -203,10 +204,10 @@ class TestKernelTileShape(unittest.TestCase):
         with open(os.path.join(kernels, "aie", "mm_dx_bf16.cc")) as f:
             src = f.read()
         shape = tuple(int(re.search(rf"unsigned {v} = (\d+);", src)[1]) for v in "rst")
-        self.assertEqual(shape, plan.MMUL)
+        self.assertEqual(shape, npu_profiles.MMUL)
         with open(os.path.join(kernels, "unified_gen.py")) as f:
             gen = f.read()
-        self.assertIn("mm_stream_dims(m, k, n, plan_mod.MMUL)", gen)
+        self.assertIn("mm_stream_dims(m, k, n, prof.mmul)", gen)
         # mlir-aie's own default differs per device (4x8x8 on AIE2P)
         self.assertNotIn(".stream_dims", gen)
 
