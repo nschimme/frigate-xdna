@@ -57,6 +57,7 @@ from aie.iron.device import from_name
 from aie.utils.hostruntime.argparse import add_compile_args
 from aie.utils.hostruntime.cli import run_design_cli
 
+from .... import npu_profiles
 from .. import plan as plan_mod
 from .. import plan_model as plan_model_mod
 
@@ -99,6 +100,7 @@ def unified(
     n: CompileTime[int],
     n_aie_cols: CompileTime[int],
     a_shims: CompileTime[int] = 4,
+    target: CompileTime[str] = "npu",
 ):
     """Layer table = comma-separated `plan.LayerSpec` strings (kinds 't', 's', 'p').
 
@@ -125,6 +127,8 @@ def unified(
         _runtime_lib_include,
     )
     from aie.iron.kernels.linalg import mm_stream_dims
+
+    prof = npu_profiles.profile(target)
 
     _lut = _kernel_source("common/lut_kernel.cc")
     _a_ty = np.ndarray[(plan_mod.strip_pixels(m) * k,), np.dtype[dtype_in]]
@@ -178,8 +182,8 @@ def unified(
             f"-I{_lut.parent.parent}",
         ],
     )
-    r, s, t = plan_mod.MMUL
-    dims = mm_stream_dims(m, k, n, plan_mod.MMUL)
+    r, s, t = prof.mmul
+    dims = mm_stream_dims(m, k, n, prof.mmul)
     assert m % r == 0 and k % s == 0 and n % t == 0
     dev = iron.get_current_device()
     assert dev is not None
@@ -523,9 +527,9 @@ def unified(
     )
 
     def sequence(A, W, ACT, A_hs, B_hs, C_hs):
-        max_inflight_bds = 14
-        max_bc_queued = 3
-        queue_depth = 4  # shim DMA task queue: one step alone may fill it
+        max_inflight_bds = prof.max_inflight_bds
+        max_bc_queued = prof.max_bc_queued
+        queue_depth = prof.queue_depth  # one step alone may fill the whole queue
 
         def _drain_prefix(open_groups, in_flight_q, count):
             for _ in range(count):
@@ -806,6 +810,7 @@ def _compile_kwargs(opts):
         k=opts.k,
         n=opts.n,
         n_aie_cols=opts.n_aie_cols,
+        target=opts.dev,
     )
 
 
