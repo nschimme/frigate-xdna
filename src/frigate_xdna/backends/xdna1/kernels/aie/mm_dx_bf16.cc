@@ -39,13 +39,13 @@
 #define BUILD_MM_DX3 1
 #endif
 
-template <int NDX>
+template <int NDX, int ZERO_MODE>
 static inline void matmul_dx_fused(const bfloat16 *__restrict pA,
                                    const bfloat16 *__restrict pB0,
                                    const bfloat16 *__restrict pB1,
                                    const bfloat16 *__restrict pB2,
                                    float *__restrict pC,
-                                   int32_t zero_init) {
+                                   int32_t zero_init_rt = 0) {
   constexpr unsigned r = 4;
   constexpr unsigned s = 8;
   constexpr unsigned t = 4;
@@ -59,112 +59,142 @@ static inline void matmul_dx_fused(const bfloat16 *__restrict pA,
   static_assert(DIM_K == 32);
   static_assert(DIM_N % (4 * t) == 0);
   static_assert(STRIP >= DIM_M + 4);
+  static_assert((rowA / 2) * (colB / 4) == 16);
 
   using MMUL = aie::mmul<r, s, t, bfloat16, bfloat16, accfloat>;
 
   AIE_PREPARE_FOR_PIPELINING
-  AIE_LOOP_MIN_ITERATION_COUNT(rowA / 2)
-  for (unsigned z = 0; z < rowA; z += 2) {
-    float *__restrict pC1 = pC + (z * colB) * MMUL::size_C;
-    float *__restrict pC2 = pC + ((z + 1) * colB) * MMUL::size_C;
+  AIE_LOOP_MIN_ITERATION_COUNT(16)
+  for (unsigned tile = 0; tile < 16; ++tile) {
+    const unsigned z = (tile >> 1) * 2;
+    const unsigned j = (tile & 1u) * 4;
+    float *__restrict pC1 = pC + (z * colB + j) * MMUL::size_C;
+    float *__restrict pC2 = pC + ((z + 1) * colB + j) * MMUL::size_C;
+    const bfloat16 *__restrict pAk = pA + (z * r) * s;
+    const bfloat16 *__restrict pB0k = pB0 + j * MMUL::size_B;
+    const bfloat16 *__restrict pB1k = pB1 + j * MMUL::size_B;
+    const bfloat16 *__restrict pB2k = pB2 + j * MMUL::size_B;
 
-    for (unsigned j = 0; j < colB; j += 4)
-      AIE_LOOP_FLATTEN {
-        const bfloat16 *__restrict pAk = pA + (z * r) * s;
-        const bfloat16 *__restrict pB0k = pB0 + j * MMUL::size_B;
-        const bfloat16 *__restrict pB1k = pB1 + j * MMUL::size_B;
-        const bfloat16 *__restrict pB2k = pB2 + j * MMUL::size_B;
+    MMUL C00, C01, C02, C03;
+    MMUL C10, C11, C12, C13;
 
-        MMUL C00, C01, C02, C03;
-        MMUL C10, C11, C12, C13;
+    const bool do_zero = (ZERO_MODE >= 0) ? (ZERO_MODE != 0) : (zero_init_rt != 0);
+    if (do_zero) {
+      auto zv = aie::zeros<float, MMUL::size_C>();
+      C00 = MMUL(zv);
+      C01 = MMUL(zv);
+      C02 = MMUL(zv);
+      C03 = MMUL(zv);
+      C10 = MMUL(zv);
+      C11 = MMUL(zv);
+      C12 = MMUL(zv);
+      C13 = MMUL(zv);
+    } else {
+      C00 = MMUL(aie::load_v<MMUL::size_C>(pC1));
+      C01 = MMUL(aie::load_v<MMUL::size_C>(pC1 + MMUL::size_C));
+      C02 = MMUL(aie::load_v<MMUL::size_C>(pC1 + 2 * MMUL::size_C));
+      C03 = MMUL(aie::load_v<MMUL::size_C>(pC1 + 3 * MMUL::size_C));
 
-        if (zero_init) {
-          auto zv = aie::zeros<float, MMUL::size_C>();
-          C00 = MMUL(zv);
-          C01 = MMUL(zv);
-          C02 = MMUL(zv);
-          C03 = MMUL(zv);
-          C10 = MMUL(zv);
-          C11 = MMUL(zv);
-          C12 = MMUL(zv);
-          C13 = MMUL(zv);
-        } else {
-          C00 = MMUL(aie::load_v<MMUL::size_C>(pC1));
-          C01 = MMUL(aie::load_v<MMUL::size_C>(pC1 + MMUL::size_C));
-          C02 = MMUL(aie::load_v<MMUL::size_C>(pC1 + 2 * MMUL::size_C));
-          C03 = MMUL(aie::load_v<MMUL::size_C>(pC1 + 3 * MMUL::size_C));
+      C10 = MMUL(aie::load_v<MMUL::size_C>(pC2));
+      C11 = MMUL(aie::load_v<MMUL::size_C>(pC2 + MMUL::size_C));
+      C12 = MMUL(aie::load_v<MMUL::size_C>(pC2 + 2 * MMUL::size_C));
+      C13 = MMUL(aie::load_v<MMUL::size_C>(pC2 + 3 * MMUL::size_C));
+    }
 
-          C10 = MMUL(aie::load_v<MMUL::size_C>(pC2));
-          C11 = MMUL(aie::load_v<MMUL::size_C>(pC2 + MMUL::size_C));
-          C12 = MMUL(aie::load_v<MMUL::size_C>(pC2 + 2 * MMUL::size_C));
-          C13 = MMUL(aie::load_v<MMUL::size_C>(pC2 + 3 * MMUL::size_C));
-        }
+    if constexpr (NDX == 1 && __AIE_ARCH__ != 21) {
+#pragma clang loop unroll(full)
+      for (unsigned i = 0; i < colA; ++i) {
+        aie::vector<bfloat16, MMUL::size_A> V0 =
+            aie::load_v<MMUL::size_A>(pAk);
+        aie::vector<bfloat16, MMUL::size_A> V1 =
+            aie::load_v<MMUL::size_A>(pAk + MMUL::size_A);
+        pAk += a_k_stride;
 
-        AIE_PREPARE_FOR_PIPELINING
-        AIE_LOOP_MIN_ITERATION_COUNT(4)
-        for (unsigned i = 0; i < colA; ++i) {
-          aie::vector<bfloat16, MMUL::size_A> V0 =
-              aie::load_v<MMUL::size_A>(pAk);
-          aie::vector<bfloat16, MMUL::size_A> V1 =
-              aie::load_v<MMUL::size_A>(pAk + MMUL::size_A);
-          aie::vector<bfloat16, MMUL::size_A> V2;
-          if constexpr (NDX >= 2) {
-            V2 = aie::load_v<MMUL::size_A>(pAk + 2 * MMUL::size_A);
-          }
-          pAk += a_k_stride;
-
-          auto mac_tap = [&](const bfloat16 *__restrict &pBk,
-                             const aie::vector<bfloat16, MMUL::size_A> &A0,
-                             const aie::vector<bfloat16, MMUL::size_A> &A1)
-                             [[gnu::always_inline]] {
-                               auto B0 = aie::load_v<MMUL::size_B>(pBk);
-                               auto B1 =
-                                   aie::load_v<MMUL::size_B>(pBk + MMUL::size_B);
-                               auto B2 = aie::load_v<MMUL::size_B>(
-                                   pBk + 2 * MMUL::size_B);
-                               auto B3 = aie::load_v<MMUL::size_B>(
-                                   pBk + 3 * MMUL::size_B);
-                               pBk += MMUL::size_B * colB;
-                               C00.mac(A0, B0);
-                               C01.mac(A0, B1);
-                               C02.mac(A0, B2);
-                               C03.mac(A0, B3);
-                               C10.mac(A1, B0);
-                               C11.mac(A1, B1);
-                               C12.mac(A1, B2);
-                               C13.mac(A1, B3);
-                             };
-
-          mac_tap(pB0k, V0, V1);
-          if constexpr (NDX >= 2) {
-            mac_tap(pB1k, aie::shuffle_down_fill(V0, V1, s),
-                    aie::shuffle_down_fill(V1, V2, s));
-          }
-          if constexpr (NDX >= 3) {
-            mac_tap(pB2k, aie::shuffle_down_fill(V0, V1, 2 * s),
-                    aie::shuffle_down_fill(V1, V2, 2 * s));
-          }
-        }
-
-        aie::store_v(pC1, C00.template to_vector<float>());
-        pC1 += MMUL::size_C;
-        aie::store_v(pC1, C01.template to_vector<float>());
-        pC1 += MMUL::size_C;
-        aie::store_v(pC1, C02.template to_vector<float>());
-        pC1 += MMUL::size_C;
-        aie::store_v(pC1, C03.template to_vector<float>());
-        pC1 += MMUL::size_C;
-
-        aie::store_v(pC2, C10.template to_vector<float>());
-        pC2 += MMUL::size_C;
-        aie::store_v(pC2, C11.template to_vector<float>());
-        pC2 += MMUL::size_C;
-        aie::store_v(pC2, C12.template to_vector<float>());
-        pC2 += MMUL::size_C;
-        aie::store_v(pC2, C13.template to_vector<float>());
-        pC2 += MMUL::size_C;
+        auto B0 = aie::load_v<MMUL::size_B>(pB0k);
+        auto B1 = aie::load_v<MMUL::size_B>(pB0k + MMUL::size_B);
+        auto B2 = aie::load_v<MMUL::size_B>(pB0k + 2 * MMUL::size_B);
+        auto B3 = aie::load_v<MMUL::size_B>(pB0k + 3 * MMUL::size_B);
+        pB0k += MMUL::size_B * colB;
+        C00.mac(V0, B0);
+        C01.mac(V0, B1);
+        C02.mac(V0, B2);
+        C03.mac(V0, B3);
+        C10.mac(V1, B0);
+        C11.mac(V1, B1);
+        C12.mac(V1, B2);
+        C13.mac(V1, B3);
       }
+    } else {
+      AIE_PREPARE_FOR_PIPELINING
+      AIE_LOOP_MIN_ITERATION_COUNT(4)
+      for (unsigned i = 0; i < colA; ++i) {
+        aie::vector<bfloat16, MMUL::size_A> V0 =
+            aie::load_v<MMUL::size_A>(pAk);
+        aie::vector<bfloat16, MMUL::size_A> V1 =
+            aie::load_v<MMUL::size_A>(pAk + MMUL::size_A);
+        aie::vector<bfloat16, MMUL::size_A> V2 =
+            aie::load_v<MMUL::size_A>(pAk + 2 * MMUL::size_A);
+        pAk += a_k_stride;
+
+        auto mac_tap = [&](const bfloat16 *__restrict &pBk,
+                           const aie::vector<bfloat16, MMUL::size_A> &A0,
+                           const aie::vector<bfloat16, MMUL::size_A> &A1)
+                           [[gnu::always_inline]] {
+                             auto B0 = aie::load_v<MMUL::size_B>(pBk);
+                             auto B1 =
+                                 aie::load_v<MMUL::size_B>(pBk + MMUL::size_B);
+                             auto B2 = aie::load_v<MMUL::size_B>(
+                                 pBk + 2 * MMUL::size_B);
+                             auto B3 = aie::load_v<MMUL::size_B>(
+                                 pBk + 3 * MMUL::size_B);
+                             pBk += MMUL::size_B * colB;
+                             C00.mac(A0, B0);
+                             C01.mac(A0, B1);
+                             C02.mac(A0, B2);
+                             C03.mac(A0, B3);
+                             C10.mac(A1, B0);
+                             C11.mac(A1, B1);
+                             C12.mac(A1, B2);
+                             C13.mac(A1, B3);
+                           };
+
+        mac_tap(pB0k, V0, V1);
+        mac_tap(pB1k, aie::shuffle_down_fill(V0, V1, s),
+                aie::shuffle_down_fill(V1, V2, s));
+        if constexpr (NDX >= 3) {
+          mac_tap(pB2k, aie::shuffle_down_fill(V0, V1, 2 * s),
+                  aie::shuffle_down_fill(V1, V2, 2 * s));
+        }
+      }
+    }
+
+    aie::store_v(pC1, C00.template to_vector<float>());
+    aie::store_v(pC1 + MMUL::size_C, C01.template to_vector<float>());
+    aie::store_v(pC1 + 2 * MMUL::size_C, C02.template to_vector<float>());
+    aie::store_v(pC1 + 3 * MMUL::size_C, C03.template to_vector<float>());
+
+    aie::store_v(pC2, C10.template to_vector<float>());
+    aie::store_v(pC2 + MMUL::size_C, C11.template to_vector<float>());
+    aie::store_v(pC2 + 2 * MMUL::size_C, C12.template to_vector<float>());
+    aie::store_v(pC2 + 3 * MMUL::size_C, C13.template to_vector<float>());
   }
+}
+
+template <int NDX>
+static inline void dispatch_mm(const bfloat16 *__restrict pA,
+                               const bfloat16 *__restrict pB0,
+                               const bfloat16 *__restrict pB1,
+                               const bfloat16 *__restrict pB2,
+                               float *__restrict pC,
+                               int32_t zero_init) {
+#if __AIE_ARCH__ == 21
+  matmul_dx_fused<NDX, -1>(pA, pB0, pB1, pB2, pC, zero_init);
+#else
+  if (zero_init)
+    matmul_dx_fused<NDX, 1>(pA, pB0, pB1, pB2, pC);
+  else
+    matmul_dx_fused<NDX, 0>(pA, pB0, pB1, pB2, pC);
+#endif
 }
 
 extern "C" {
@@ -173,7 +203,7 @@ extern "C" {
 void mm_dx_bf16(const bfloat16 *__restrict pA, const bfloat16 *__restrict pB,
                 float *__restrict pC, int32_t zero_init) {
   event0();
-  matmul_dx_fused<1>(pA, pB, pB, pB, pC, zero_init);
+  dispatch_mm<1>(pA, pB, pB, pB, pC, zero_init);
   event1();
 }
 #endif
@@ -183,7 +213,7 @@ void mm_dx2_bf16(const bfloat16 *__restrict pA, const bfloat16 *__restrict pB0,
                  const bfloat16 *__restrict pB1, float *__restrict pC,
                  int32_t zero_init) {
   event0();
-  matmul_dx_fused<2>(pA, pB0, pB1, pB0, pC, zero_init);
+  dispatch_mm<2>(pA, pB0, pB1, pB0, pC, zero_init);
   event1();
 }
 #endif
@@ -193,7 +223,7 @@ void mm_dx3_bf16(const bfloat16 *__restrict pA, const bfloat16 *__restrict pB0,
                  const bfloat16 *__restrict pB1, const bfloat16 *__restrict pB2,
                  float *__restrict pC, int32_t zero_init) {
   event0();
-  matmul_dx_fused<3>(pA, pB0, pB1, pB2, pC, zero_init);
+  dispatch_mm<3>(pA, pB0, pB1, pB2, pC, zero_init);
   event1();
 }
 #endif
