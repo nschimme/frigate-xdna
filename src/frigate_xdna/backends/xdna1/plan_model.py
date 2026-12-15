@@ -1095,6 +1095,8 @@ class _Emitter:
         self.layer0 = None
         self.inp_name = None
         self.inp_size = 0
+        self._im2col_info = None
+        self._prepared_conv = {}
 
     def _host(self, kind, src, dst, info):
         self.steps.append(("host", HostPass(kind, src, dst, info)))
@@ -1149,21 +1151,24 @@ class _Emitter:
 
     def _im2col_from_image(self, n, wd):
         out_size = self.inp_size // 2
-        pix = plan.pix_count(out_size, LAY, self.m)
-        g_shr = plan.geo(out_size, LAY)
-        info = {
-            "base": self.base,
-            "o": g_shr["O"],
-            "wp": g_shr["Wp"],
-            "pitch": 32,
-            "pix": pix,
-            "src": self.inp_name,
-            "level": out_size,
-            "src_level": self.inp_size,
-        }
+        info = self._im2col_info
+        if info is None:
+            pix = plan.pix_count(out_size, LAY, self.m)
+            g_shr = plan.geo(out_size, LAY)
+            info = {
+                "base": self.base,
+                "o": g_shr["O"],
+                "wp": g_shr["Wp"],
+                "pitch": 32,
+                "pix": pix,
+                "src": self.inp_name,
+                "level": out_size,
+                "src_level": self.inp_size,
+            }
+            self._im2col_info = info
+            self.base += pix * 32
+            self._host("im2col_img", self.inp_name, n.name, info)
         self.planes[n.name] = info
-        self.base += pix * 32
-        self._host("im2col_img", self.inp_name, n.name, info)
         li = list(range(27)) + [-1] * 5
         sw = np.zeros((wd.shape[0], 32, 1, 1), np.float32)
         sw[:, :27] = wd.transpose(0, 2, 3, 1).reshape(wd.shape[0], 27, 1, 1)
@@ -1175,7 +1180,7 @@ class _Emitter:
         stride = list(_attr(n, "strides", [1, 1]))
         return "s" if stride == [2, 2] else "t"
 
-    def conv(self, n):
+    def _prepare_conv(self, n):
         w, b = self.init[n.input[1]], self.init[n.input[2]]
         out = self.maps.silu.get(n.output[0], n.output[0])
         mode = 1 if n.output[0] in self.maps.silu else 0
@@ -1190,24 +1195,23 @@ class _Emitter:
         else:
             src = self._conv_input(n, kind)
             sw = stored_weights(wd, src.li)
+        return kind, src, sw, out, mode, w.shape[0], b
+
+    def conv(self, n, prepared=None):
+        kind, src, sw, out, mode, c_out, b = (
+            prepared if prepared is not None else self._prepare_conv(n)
+        )
         osl = self.maps.slots[out]
         region = self.regions[osl.region]
-        c_out = w.shape[0]
-        entries = (
-            [(0, c_out)]
-            if kind == "p"
-            else [(o, min(c_out, o + 128)) for o in range(0, c_out, 128)]
+        spec = plan.LayerSpec(
+            kind, src.level, len(src.li), up32(c_out), mode, 1,
+            src.base, src.pitch, src.c0,
+            region["base"], region["pitch"], osl.c0,
+            self.w_off, c_out, LAY, src.second_base,
         )
-        for e, (o0, o1) in enumerate(entries):
-            spec = plan.LayerSpec(
-                kind, src.level, len(src.li), up32(o1 - o0), mode, 1,
-                src.base, src.pitch, src.c0,
-                region["base"], region["pitch"], osl.c0 + o0,
-                self.w_off, o1 - o0, LAY, src.second_base,
-            )
-            self.w_off += (spec.K + 32) * spec.N
-            self.layers.append(Layer(n.name, spec, sw[o0:o1], b[o0:o1], out, e, o0))
-            self.steps.append(("layer", len(self.layers) - 1))
+        self.w_off += (spec.K + 32) * spec.N
+        self.layers.append(Layer(n.name, spec, sw, b, out, 0, 0))
+        self.steps.append(("layer", len(self.layers) - 1))
 
     def copies(self, n):
         for src, dst in self.placement.copy_ops.get(n.output[0], ()):
@@ -1229,22 +1233,98 @@ class _Emitter:
         scale = _resize_scale(n, self.init, self.shapes, n.name or n.output[0])
         self._host("resize", n.input[0], n.output[0], {"scale": scale})
 
-    def run(self, nodes):
-        handlers = {
-            "Concat": self.copies,
-            "Add": self.copies,
-            "Sum": self.copies,
-            "Conv": self.conv,
-            "AveragePool": self.avgpool,
-            "MaxPool": self.maxpool,
-            "Resize": self.resize,
-        }
-        npu_convs = self.maps.npu_convs
+    def _node_role(self, n, npu_convs):
+        op = n.op_type
+        if op == "Conv" and id(n) in npu_convs:
+            kind = self._conv_kind(n, self.init[n.input[1]].shape[2])
+            return "s_conv" if kind == "s" else "npu_conv"
+        if op in ("Resize", "MaxPool"):
+            return "host"
+        if op == "AveragePool":
+            return "zero" if n.output[0] in self.maps.fused_avg else "host"
+        if op in ("Concat", "Add", "Sum"):
+            has_copy = bool(self.placement.copy_ops.get(n.output[0]))
+            return "host" if has_copy else "zero"
+        return "zero"
+
+    def _node_deps(self, nodes):
+        prod_idx = {}
+        for idx, n in enumerate(nodes):
+            for o in n.output:
+                if o:
+                    prod_idx[o] = idx
+            if n.op_type == "Conv" and n.output[0] in self.maps.silu:
+                prod_idx[self.maps.silu[n.output[0]]] = idx
+        deps = []
         for n in nodes:
-            handler = handlers.get(n.op_type)
-            if handler is None or (n.op_type == "Conv" and n not in npu_convs):
-                continue
-            handler(n)
+            d = {prod_idx[t] for t in n.input if t in prod_idx}
+            if n.op_type in ("Concat", "Add", "Sum"):
+                for src, _dst in self.placement.copy_ops.get(n.output[0], ()):
+                    if src in prod_idx:
+                        d.add(prod_idx[src])
+            deps.append(d)
+        return deps
+
+    def _emit_host_node(self, n):
+        op = n.op_type
+        if op in ("Concat", "Add", "Sum"):
+            self.copies(n)
+        elif op == "AveragePool":
+            self.avgpool(n)
+        elif op == "MaxPool":
+            self.maxpool(n)
+        elif op == "Resize":
+            self.resize(n)
+
+    def _npu_wave(self, nodes, roles, deps, done):
+        while True:
+            ready = [
+                i for i in range(len(nodes))
+                if i not in done and deps[i].issubset(done)
+                and (
+                    roles[i] in ("zero", "npu_conv")
+                    or (roles[i] == "s_conv" and i in self._prepared_conv)
+                )
+            ]
+            if not ready:
+                return
+            for i in ready:
+                if roles[i] != "zero":
+                    self.conv(nodes[i], self._prepared_conv.pop(i, None))
+                done.add(i)
+
+    def _host_wave(self, nodes, roles, deps, done):
+        while True:
+            ready = [
+                i for i in range(len(nodes))
+                if i not in done and deps[i].issubset(done)
+                and (
+                    roles[i] in ("zero", "host")
+                    or (roles[i] == "s_conv" and i not in self._prepared_conv)
+                )
+            ]
+            if not ready:
+                return
+            for i in ready:
+                if roles[i] == "host":
+                    self._emit_host_node(nodes[i])
+                    done.add(i)
+                elif roles[i] == "s_conv":
+                    self._prepared_conv[i] = self._prepare_conv(nodes[i])
+                else:
+                    done.add(i)
+
+    def run(self, nodes):
+        npu_convs = {id(c) for c in self.maps.npu_convs}
+        roles = [self._node_role(n, npu_convs) for n in nodes]
+        deps = self._node_deps(nodes)
+        done = set()
+        while len(done) < len(nodes):
+            before = len(done)
+            self._npu_wave(nodes, roles, deps, done)
+            self._host_wave(nodes, roles, deps, done)
+            if len(done) == before and not self._prepared_conv:
+                raise PlanError("cyclic dependency while scheduling nodes")
 
 
 def _segments(steps):

@@ -1255,5 +1255,64 @@ class TestArtifactBounds(unittest.TestCase):
             plan_io.read(path)
 
 
+@unittest.skipUnless(HAVE_ONNX, "needs onnx")
+class TestWaveAndUnsplit(unittest.TestCase):
+    def _dual_branch_model(self, cout_wide=256):
+        rng = np.random.default_rng(7)
+        inits, nodes = [], []
+        b0 = _conv_node(inits, nodes, "stem0", "images", 3, 32, 3, 2, rng=rng)
+        b1 = _conv_node(inits, nodes, "stem1", "images", 3, 32, 3, 2, rng=rng)
+        s0 = _conv_node(inits, nodes, "s0", b0, 32, cout_wide, 3, 2, rng=rng)
+        s1 = _conv_node(inits, nodes, "s1", b1, 32, 64, 3, 2, rng=rng)
+        t0 = _conv_node(inits, nodes, "t0", s0, cout_wide, cout_wide, 3, 1, rng=rng)
+        t1 = _conv_node(inits, nodes, "t1", s1, 64, 64, 3, 1, rng=rng)
+        nodes.append(
+            helper.make_node("Concat", [t0, t1], ["cat"], name="/m/cat/Concat", axis=1)
+        )
+        out = _conv_node(
+            inits, nodes, "head", "cat", cout_wide + 64, 18, 1, silu=False, rng=rng
+        )
+        g = helper.make_graph(
+            nodes,
+            "dual_branch",
+            [
+                helper.make_tensor_value_info(
+                    "images", TensorProto.FLOAT, [1, 3, 320, 320]
+                )
+            ],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, None)],
+            inits,
+        )
+        return shape_inference.infer_shapes(
+            helper.make_model(g, opset_imports=[helper.make_opsetid("", 14)])
+        )
+
+    def test_wide_ts_convs_emit_single_layer_without_128_split(self):
+        from frigate_xdna.backends.xdna1 import plan_model
+
+        P = plan_model.build(self._dual_branch_model(cout_wide=256), 64)
+        self.assertEqual(plan_model.check(P), [])
+        s0_layers = [L for L in P.layers if L.node == "/m/s0/Conv"]
+        t0_layers = [L for L in P.layers if L.node == "/m/t0/Conv"]
+        self.assertEqual(len(s0_layers), 1)
+        self.assertEqual(len(t0_layers), 1)
+        self.assertEqual(s0_layers[0].spec.N, 256)
+        self.assertEqual(t0_layers[0].spec.N, 256)
+
+    def test_im2col_dedup_and_wave_coalescing(self):
+        from frigate_xdna.backends.xdna1 import plan_model
+
+        P = plan_model.build(self._dual_branch_model(cout_wide=256), 64)
+        im2cols = [
+            st[1] for st in P.steps if st[0] == "host" and st[1].kind == "im2col_img"
+        ]
+        self.assertEqual(len(im2cols), 1)
+        stems = [L for L in P.layers if L.node in ("/m/stem0/Conv", "/m/stem1/Conv")]
+        self.assertEqual(len(stems), 2)
+        self.assertEqual(stems[0].spec.in_base, stems[1].spec.in_base)
+        # [im2col] -> [stem0, stem1] -> [planes0, planes1] -> [s0, s1, t0, t1, head]
+        self.assertEqual(P.segments, [(0, 2), (2, 7)])
+
+
 if __name__ == "__main__":
     unittest.main()
