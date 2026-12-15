@@ -6,7 +6,9 @@ S/M/C (18 classes) on **one XDNA1 host**, through the XDNA1 backend (`xdna1-bf16
 640 results: [YOLOV9-640-XDNA1.md](YOLOV9-640-XDNA1.md). No 24 h soak.
 
 Measured on 2026-12-13 on an image built from a working tree of this change, before its rebase onto
-#46, #48, #50 and #51. The hardware figures below have not all been repeated since.
+#46, #48, #50 and #51. The hardware figures below have not all been repeated since; the
+[full 320 re-sweep](#full-320-re-sweep-2026-12-15) re-measured the lineup on 2026-12-15 with
+later commits.
 
 Method: offline compile verification across all 16 static models (`check_stream.py`: 0 problems
 on every segment), then fresh data directory per model -> `fxdna serve` -> `prepare --wait` ->
@@ -92,14 +94,40 @@ pre-optimization `memtile2` baseline):
 * **180-frame ORT accuracy (`ab-phaseb3`):** 77/77 reference detections >= 0.4 matched, 0 missed,
   0 without ORT counterpart (>= 0.25), `|dscore| mean 0.0051 max 0.109` (`PASS`).
 
+## Full 320 re-sweep (2026-12-15)
+
+Current XDNA1 numbers, measured on the appliance image built from `xdna1-m320-latency`
+(`8fb8c37`, stacked on #47) with `packaging/xdna1/Dockerfile` ([XDNA1.md](XDNA1.md)); same
+protocol and per-model gates as the tables above (0 wrongly-zero replies everywhere, device
+idle at the end). The branch's M-320 kernel/host-path work cuts dbro M-320 p50 by 14.4% and
+cgroup CPU by 34% against the #47 baseline; the experiment history is in the branch's commits.
+
+| Model | prep s | .rai MB | ZMQ p50 / p95 / p99 (ms) | Sustained req/s | CPU (core-ms) | Mem (MiB) | ORT check (20f) |
+|---|---|---|---|---|---|---|---|
+| ori T | 16.0 | 8.0 | 18.04 / 18.99 / 20.58 | 53.8 | 5.2 | 565 | 15/15 |
+| ori S | 14.9 | 20.7 | 22.61 / 24.18 / 28.48 | 43.0 | 6.2 | 780 | 21/21 |
+| ori M | 18.9 | 47.9 | 36.86 / 39.24 / 44.38 | 26.6 | 10.7 | 1121 | 27/27 |
+| ori C | 18.6 | 54.5 | 40.77 / 43.33 / 45.53 | 24.1 | 11.6 | 1300 | 23/23 |
+| ori E | 27.5 | 133.3 | 85.32 / 89.07 / 91.28 | 11.6 | 21.6 | 2529 | 26/26 |
+| dbro S | 13.2 | 14.9 | 17.16 / 18.02 / 18.63 | 56.4 | 3.5 | 637 | 6/6 |
+| dbro M | 13.7 | 49.1 | 38.24 / 39.48 / 39.96 | 25.8 | 6.5 | 879 | 7/7 |
+| dbro C | 19.8 | 54.4 | 39.85 / 42.57 / 44.26 | 24.7 | 10.4 | 1231 | 7/7 |
+| WongKinYiu T | 13.1 | 8.0 | 16.45 / 17.09 / 17.75 | 58.9 | 3.5 | 438 | 15/15 |
+| WongKinYiu C | 15.9 | 54.5 | 37.93 / 39.56 / 41.09 | 26.0 | 8.4 | 1237 | 23/23 |
+
+The two WongKinYiu rows are the exports supplied with #46 — the same public files as the XDNA2
+table in [YOLOV9-320-SCALING.md](YOLOV9-320-SCALING.md) (T `338ba4ad…`, C `c7009a1c…`) — and
+behave identically to the `ori` T/C on this runtime.
+
 ## Verdict and recommendation
 
 * **All five 80-class 320 variants (T through E) and dbro S/M/C run end to end on XDNA1 under
-  Frigate's default 200 ms zmq timeout on warm requests** (`17.8–94.3 ms` p50).
-* First request after idle is `128–181 ms` for T/S/M/C and `242 ms` for E-320.
-* **Practical choice on XDNA1: S-320** (`41.5`–`54.8 req/s`, `17.8`–`23.6 ms`), or **M-320 / C-320**
-  (`22`–`24 req/s`, `41`–`45 ms`) when detection quality matters more. **E-320** (`10.5 req/s`,
-  `94.3 ms`) is now viable if the NPU is kept awake or occasional idle-wake timeouts are acceptable.
+  Frigate's default 200 ms zmq timeout on warm requests** (`16.5–85.3 ms` p50).
+* First request after idle is `152–239 ms` (runtime autosuspend).
+* **Practical choice on XDNA1: S-320** (`43`–`56 req/s`, `17.2`–`22.6 ms`), or **M-320 / C-320**
+  (`24`–`27 req/s`, `37`–`41 ms`) when detection quality matters more. **E-320** (`11.6 req/s`,
+  `85.3 ms`) is now viable if the NPU is kept awake or occasional idle-wake timeouts are
+  acceptable.
 * Size the detector from the measured req/s against your own camera count, frame rate and motion
   gating; no claim is made for eight cameras at 15 fps on the larger variants. Quality figures are
   upstream's COCO AP at 640; none was measured here.

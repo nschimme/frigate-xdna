@@ -16,13 +16,15 @@ Ryzen 9 7940HS), so this is a platform comparison, not a controlled one.
 
 ## 320x320
 
+XDNA1 p50/req/s from the 2026-12-15 re-sweep; XDNA2 and XDNA1 640 from 2026-09-24 / 2026-12-13.
+
 | Var | XDNA2 p50 | XDNA2 req/s | XDNA1 p50 | XDNA1 req/s | XDNA1 slower |
 |---|---:|---:|---:|---:|---:|
-| T | 7.37 ms | 134.0 | 19.20 ms | 50.7 | 2.6x |
-| S | 8.98 ms | 110.3 | 23.60 ms | 41.5 | 2.6x |
-| M | 13.13 ms | 75.4 | 41.10 ms | 24.0 | 3.1x |
-| C | 14.09 ms | 70.6 | 44.87 ms | 22.1 | 3.2x |
-| E | 69.36 ms | 14.4 | 94.33 ms | 10.5 | 1.4x |
+| T | 7.37 ms | 134.0 | 18.04 ms | 53.8 | 2.4x |
+| S | 8.98 ms | 110.3 | 22.61 ms | 43.0 | 2.5x |
+| M | 13.13 ms | 75.4 | 36.86 ms | 26.6 | 2.8x |
+| C | 14.09 ms | 70.6 | 40.77 ms | 24.1 | 2.9x |
+| E | 69.36 ms | 14.4 | 85.32 ms | 11.6 | 1.2x |
 
 ## 640x640
 
@@ -47,10 +49,10 @@ Ryzen 9 7940HS), so this is a platform comparison, not a controlled one.
 ## What differs in practice
 
 * **Recommended model:** C-320 on XDNA2 (the quality/performance inflection); S-320, or
-  M-320 / C-320 if quality matters more, on XDNA1: T/S/M/C/E-320 (`19–94 ms`) and T/S/M/C-640
+  M-320 / C-320 if quality matters more, on XDNA1: T/S/M/C/E-320 (`18–85 ms`) and T/S/M/C-640
   (`52–135 ms`) all fit under Frigate's 200 ms default zmq timeout on warm requests, while E-640
   (`293 ms`) exceeds it. Keep the NPU awake if first-after-idle timeouts (`166–441 ms`) matter.
-* **Capacity:** XDNA1 sustains 10.5–50.7 req/s at 320 (up to 54.8 req/s on 18-class `dbro` S-320)
+* **Capacity:** XDNA1 sustains 11.6–53.8 req/s at 320 (up to 56.4 req/s on 18-class `dbro` S-320)
   and 3.4–19.1 req/s at 640; XDNA2 sustains 14–134 req/s at 320. Size the detector from the
   measured req/s against your own camera count, frame rate and motion gating.
 * **Compile:** XDNA1's open toolchain compiles in 10–39 s; XDNA2's vendor flow takes 7–25 minutes.
