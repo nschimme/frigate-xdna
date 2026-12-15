@@ -519,8 +519,9 @@ class Simulation:
         if key not in self._layer:
             plan = self.plan
             sp = self.specs[li]
-            g, _ng, sched, pp = plan.pair_schedule(sp, self.m, N, self.n_cols)
-            _gr, lc, rn_col, mbs = sched[col]
+            g, ng, sched, pp = plan.pair_schedule(sp, self.m, N, self.n_cols)
+            gr, lc, rn_col, mbs = sched[col]
+            hwp = plan.layer_geo(sp, self.m)["hwp"]
             passes = pp[col // 2] if self.n_cols == 4 else pp[col]
             dx = {"p": [1], "t": [3, 3, 3], "s": [2, 1, 2, 1, 2, 1]}[sp.kind]
             starts = [
@@ -529,7 +530,9 @@ class Simulation:
                 else None
                 for ap in range(passes)
             ]
-            self._layer[key] = (mbs, passes, rn_col, dx, sp.Cin // K, starts)
+            self._layer[key] = (
+                gr, ng, hwp, mbs, passes, rn_col, dx, sp.Cin // K, starts
+            )
         return self._layer[key]
 
     def _bad_tile(self, core, what, got):
@@ -594,19 +597,24 @@ class Simulation:
             core.push_c()
             core.ops += 1
 
-    def _run_pass(self, core, li, mb, ap, rn_p, dx, n_chunks, nxt):
+    def _run_pass(self, core, li, mb, ap, rn_p, dx, n_chunks, nxt, skip_a=False):
         for n_dx in dx:
             for _c in range(n_chunks):
-                while not core.a:
-                    core.wait = ("A", li, mb, ap)
-                    yield
+                if not skip_a:
+                    while not core.a:
+                        core.wait = ("A", li, mb, ap)
+                        yield
                 nxt = yield from self._run_chunk_b(core, li, mb, ap, rn_p, n_dx, nxt)
-                core.take_a()
+                if not skip_a:
+                    core.take_a()
                 core.ops += 1
         yield from self._run_bias_c(core, li, mb, ap, rn_p, nxt)
 
     def _program(self, core):
         max_rn = self.plan.MAX_RN
+        is_2x2 = f"A_L2L1_p{core.col // 2}_r{core.row}" in self.channels or (
+            self.n_cols == 4
+        )
         while True:
             hdr = yield from self._consume_header(core)
             if hdr is None:
@@ -614,12 +622,18 @@ class Simulation:
             (h0, h1), b_idx, h_col = hdr
             b0 = h0 + b_idx * self.plan.HDR_SLOTS
             for li in range(b0, min(h1, b0 + self.plan.HDR_SLOTS)):
-                mbs, passes, rn_col, dx, n_chunks, starts = self._layer_info(li, h_col)
+                info = self._layer_info(li, h_col)
+                gr, ng, hwp, mbs, passes, rn_col, dx, n_chunks, starts = info
                 for mb in range(mbs):
+                    skip_a = (
+                        is_2x2
+                        and core.row >= 2
+                        and (gr + mb * ng) * 4 * self.m + 2 * self.m >= hwp
+                    )
                     for ap in range(passes):
                         rn_p = max(0, min(max_rn, rn_col - ap * max_rn))
                         yield from self._run_pass(
-                            core, li, mb, ap, rn_p, dx, n_chunks, starts[ap]
+                            core, li, mb, ap, rn_p, dx, n_chunks, starts[ap], skip_a
                         )
 
     # --- running ------------------------------------------------------------------

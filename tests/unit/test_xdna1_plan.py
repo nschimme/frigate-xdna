@@ -197,6 +197,22 @@ class TestColumnSchedules(unittest.TestCase):
             bits, plan.bf16_bits(floats.astype(np.float32)).reshape(bits.shape)
         )
 
+    def test_spill_half_a_skip_walks(self):
+        sp10 = _spec(h=10, n=64, cin=32, in_P=32)  # hwp = 110 <= 128
+        self.assertFalse(plan.half_is_spill(sp10, 64, 0, 0))
+        self.assertTrue(plan.half_is_spill(sp10, 64, 0, 1))
+        self.assertTrue(len(plan.a_walks_half(sp10, 64, 0, 0)) > 0)
+        self.assertEqual(plan.a_walks_half(sp10, 64, 0, 1), [])
+        self.assertEqual(plan.a_walks_half_batch(sp10, 64, 0, 2, 1, 1), [])
+
+        sp40 = plan.LayerSpec("p", 40, 32, 64, 1, 1, 0, 32, 0, 0, 64, 0, 0, 64, "shr")
+        # hwp = 1640, pair 0 mbs=[0, 2, 4, 6]: mb=6 half 1 starts at 1664 >= 1640
+        self.assertFalse(plan.half_is_spill(sp40, 64, 4, 1))
+        self.assertTrue(plan.half_is_spill(sp40, 64, 6, 1))
+        batch_h1 = plan.a_walks_half_batch(sp40, 64, 0, 2, 4, 1)
+        self.assertEqual(len(batch_h1), 1)
+        self.assertEqual(batch_h1[0][1][0], 3)  # trimmed trailing spill step mb=6
+
 
 class TestKernelTileShape(unittest.TestCase):
     def test_the_dma_reorders_use_the_shape_the_kernels_are_written_for(self):

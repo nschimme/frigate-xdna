@@ -175,6 +175,8 @@ class Exec:
 
     def _read_a_half(self, sp, mb, half_idx, n_chunks):
         walks = plan.a_walks_half(sp, self.m, mb, half_idx)
+        if not walks:
+            return []
         arrs = [
             np.array(
                 strided(
@@ -220,13 +222,11 @@ class Exec:
         """A of one row group as the cores see it: (rows_per, K), tiles in the order
         the core reads them (matching `plan.pack_weights_grouped`)."""
         n_chunks = sp.Cin // 32
-        strips = [
-            np.concatenate([h0, h1], axis=1)
-            for h0, h1 in zip(
-                self._read_a_half(sp, mb, 0, n_chunks),
-                self._read_a_half(sp, mb, 1, n_chunks),
-            )
-        ]
+        halves0 = self._read_a_half(sp, mb, 0, n_chunks)
+        halves1 = self._read_a_half(sp, mb, 1, n_chunks)
+        if not halves1:
+            halves1 = [np.zeros_like(h0) for h0 in halves0]
+        strips = [np.concatenate([h0, h1], axis=1) for h0, h1 in zip(halves0, halves1)]
         return np.concatenate(
             self._slice_a_strips(strips, sp.kind, self.m, rows_per), axis=1
         )

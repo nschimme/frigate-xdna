@@ -211,7 +211,7 @@ def _emit_header(sb, hdr_offs, seg, b_idx, n_cols):
 
 def _emit_layer_step(sb, sp, step, ap, n_cols=4, is_2x2=True, repeat_b=False):
     """Emit C drains, B fill, and A fills for one `(step, a_pass)`, returning C tids."""
-    g, _ng, sched, pp = plan.pair_schedule(sp, 64, 32, n_cols)
+    g, ng, sched, pp = plan.pair_schedule(sp, 64, 32, n_cols)
     a_obj = 4352 if is_2x2 else 8704
     strips = (sp.Cin // 32) * {"p": 1, "t": 3, "s": 6}[sp.kind]
     c_tids = []
@@ -246,10 +246,14 @@ def _emit_layer_step(sb, sp, step, ap, n_cols=4, is_2x2=True, repeat_b=False):
     a_arg = 0 if sp.in_buf == 0 else 2
     if is_2x2:
         for p in range(2):
-            if step < sched[2 * p][3] and ap < pp[p]:
+            p_gr, _, _, p_mbs = sched[2 * p]
+            if step < p_mbs and ap < pp[p]:
+                mb = p_gr + step * ng
+                send_h1 = not plan.half_is_spill(sp, 64, mb, 1)
                 for _ in range(strips):
                     sb.cfg_start(f"A_L3L2_{2 * p}", a_arg, 0, a_obj)
-                    sb.cfg_start(f"A_L3L2_{2 * p + 1}", a_arg, 0, a_obj)
+                    if send_h1:
+                        sb.cfg_start(f"A_L3L2_{2 * p + 1}", a_arg, 0, a_obj)
     else:
         for col in range(n_cols):
             if step < sched[col][3] and ap < pp[col]:
@@ -347,9 +351,11 @@ class TestCheckStream(unittest.TestCase):
                     strides=strides,
                 )
         for p in range(2):
-            for _ in range(sched[2 * p][3]):
+            p_gr, _, _, p_mbs = sched[2 * p]
+            for step in range(p_mbs):
                 sb.cfg_start(f"A_L3L2_{2 * p}", 0, 0, 4352)
-                sb.cfg_start(f"A_L3L2_{2 * p + 1}", 0, 0, 4352)
+                if not plan.half_is_spill(sp, 64, p_gr + step * 2, 1):
+                    sb.cfg_start(f"A_L3L2_{2 * p + 1}", 0, 0, 4352)
         for tid in c_tids:
             sb.await_task(tid)
         self.assertEqual(self._check(P_rep, (0, 1), sb.finish()), [])
@@ -437,7 +443,6 @@ class TestCheckStream(unittest.TestCase):
         sb.cfg_start("B_L3L2_0", 1, P_b.layers[0].spec.w_off, 2048)
         for _ in range(2):
             sb.cfg_start("A_L3L2_0", 0, 0, 4352)
-            sb.cfg_start("A_L3L2_1", 0, 0, 4352)
         for _ in range(3):
             sb.cfg_start("C_L2L3_0", 2, 0, 8192, token=True)
         sb.cfg_start("C_L2L3_0", 2, 0, 8192, token=True)
@@ -452,7 +457,6 @@ class TestCheckStream(unittest.TestCase):
         off, sz, st = plan.b_walk_pass(P_b.layers[0].spec, 0, 2, 1, 0, 32, 32)
         sb.cfg_start("B_L3L2_0", 1, off, math.prod(sz), sizes=sz, strides=st)
         sb.cfg_start("A_L3L2_0", 0, 0, 4352)
-        sb.cfg_start("A_L3L2_1", 0, 0, 4352)
         for _ in range(3):
             sb.cfg_start("C_L2L3_0", 2, 0, 8192, token=True)
         sb.cfg_start("C_L2L3_0", 2, 0, 8192, token=True)
@@ -460,9 +464,9 @@ class TestCheckStream(unittest.TestCase):
         self.assertTrue(any("start of" in e and "C_L2L3_0" in e for e in errs), errs)
 
     def test_awaiting_a_batch_requires_b(self):
-        # Finding 4: 't' with Cin=64 needs 6 A strips > A FIFO depth (2+2=4),
-        # so awaiting the 5th A fill requires B to have arrived first.
-        P = _make_plan([_spec("t", H=8, Cin=64, N=64)])
+        # Finding 4: 't' with H=12 (hwp=156: 1 M-block, both halves active) and Cin=64
+        # needs 6 A strips > A FIFO depth (4), so awaiting the 5th needs B first.
+        P = _make_plan([_spec("t", H=12, Cin=64, N=64)])
         _, hdr_offs = plan.pack_seg_headers(
             [layer.spec for layer in P.layers], P.segments, P.m,
             k=32, n=32, n_cols=4, base_w_elems=P.w_weights_elems,
@@ -521,15 +525,21 @@ class TestCheckStream(unittest.TestCase):
         )
         sp = P.layers[0].spec
 
-        # 1. C drain awaited without A (or missing half of 2x2 pair).
+        # 1. C drain awaited without A (or missing half of 2x2 pair on H=16).
+        P_active = _make_plan([_spec("p", H=16, Cin=32, N=64)])
+        _, hdr_act = plan.pack_seg_headers(
+            [layer.spec for layer in P_active.layers], P_active.segments, P_active.m,
+            k=32, n=32, n_cols=4, base_w_elems=P_active.w_weights_elems,
+        )
+        sp_act = P_active.layers[0].spec
         sb = _SeqBuilder()
-        _emit_header(sb, hdr_offs, (0, 1), 0, 4)
+        _emit_header(sb, hdr_act, (0, 1), 0, 4)
         c0 = sb.cfg_start("C_L2L3_0", 2, 0, 8192, token=True)
-        off, sz, st = plan.b_walk_pass(sp, 0, 2, 1, 0, 32, 32)
+        off, sz, st = plan.b_walk_pass(sp_act, 0, 2, 1, 0, 32, 32)
         sb.cfg_start("B_L3L2_0", 1, off, math.prod(sz), sizes=sz, strides=st)
         sb.cfg_start("A_L3L2_0", 0, 0, 4352)  # missing A_L3L2_1
         sb.await_task(c0)
-        errs = self._check(P, (0, 1), sb.finish())
+        errs = self._check(P_active, (0, 1), sb.finish())
         self.assertTrue(any("await of" in e and "C_L2L3_0" in e for e in errs), errs)
 
         # 2. C task awaited twice.
@@ -577,7 +587,6 @@ class TestCheckStream(unittest.TestCase):
         off1, sz1, st1 = plan.b_walk_pass(P2.layers[1].spec, 0, 2, 1, 0, 32, 32)
         sb.cfg_start("B_L3L2_0", 1, off1, math.prod(sz1), sizes=sz1, strides=st1)
         sb.cfg_start("A_L3L2_0", 0, 0, 4352)
-        sb.cfg_start("A_L3L2_1", 0, 0, 4352)
         sb.await_task(c0)
         errs = self._check(P2, (0, 2), sb.finish())
         self.assertTrue(any("expects layer 0" in e for e in errs), errs)
@@ -634,7 +643,6 @@ class TestCheckStream(unittest.TestCase):
             sb.cfg_start(f"B_L3L2_{col}", 1, off + 2048, 1024)
         for _ in range(2):
             sb.cfg_start("A_L3L2_0", 0, 0, 4352)
-            sb.cfg_start("A_L3L2_1", 0, 0, 4352)
         for tid in c_tids:
             sb.await_task(tid)
         self.assertEqual(self._check(P, (0, 1), sb.finish()), [])
@@ -733,7 +741,6 @@ class TestCheckStream(unittest.TestCase):
                 )
             )
         a_tids.append(sb.cfg_start("A_L3L2_0", 0, 0, 4352))
-        a_tids.append(sb.cfg_start("A_L3L2_1", 0, 0, 4352))
         for tid in c_tids:
             sb.await_task(tid)
             sb.free_task(tid)
@@ -802,6 +809,15 @@ class TestCheckStream(unittest.TestCase):
             sb.await_task(tid)
         errs = self._check(P, (0, 1), sb.finish())
         self.assertTrue(any("before completion is proven" in e for e in errs), errs)
+
+    def test_spill_half_a_skip(self):
+        # On H=8 (hwp=72 < 128), sending A_L3L2_1 leaves objects unconsumed in half 1.
+        P = _make_plan([_spec("p", H=8, Cin=32, N=64)])
+        self.assertEqual(self._check(P, (0, 1), _emit_segment(P, (0, 1))), [])
+        bad_seq = _emit_segment(P, (0, 1)).replace(
+            "@A_L3L2_0__shim_alloc", "@A_L3L2_1__shim_alloc", 1
+        )
+        self.assertTrue(self._check(P, (0, 1), bad_seq))
 
     def test_dma_free_then_proof_then_reuse_passes(self):
         # Freeing non-token A/B tasks before awaiting C, awaiting C (which proves

@@ -641,13 +641,29 @@ def _a_walks_nc32hw(sp, m, blk, n_rows, row_off_mult):
     return emit(sp.in_base, L["q0"] + base_row, m, 1)
 
 
+def half_is_spill(sp, m, blk, half_idx):
+    """Whether 2-row half `half_idx` of M-block `blk` starts past valid `hwp`."""
+    return half_idx == 1 and blk * N_ROWS * m + 2 * m >= layer_geo(sp, m)["hwp"]
+
+
 def a_walks_half(sp, m, blk, half_idx):
     """Shim fills of one 2-row half (`half_idx` in 0, 1) of an M-block in NC32HW."""
+    if half_is_spill(sp, m, blk, half_idx):
+        return []
     return _a_walks_nc32hw(sp, m, blk, 2, 2 * half_idx)
 
 
 def a_walks_half_batch(sp, m, mb0, n_groups, batch_steps, half_idx):
     """Batched shim fills of one 2-row half across `batch_steps` consecutive steps."""
+    if half_idx == 1:
+        while batch_steps > 0 and half_is_spill(
+            sp, m, mb0 + (batch_steps - 1) * n_groups, 1
+        ):
+            batch_steps -= 1
+        if batch_steps <= 0:
+            return []
+        if batch_steps == 1:
+            return a_walks_half(sp, m, mb0, half_idx)
     if sp.kind == "p" and sp.Cin == 32 and 1 < batch_steps <= 64:
         step_stride = n_groups * N_ROWS * m * 32
         if step_stride <= MAX_SHIM_STRIDE:

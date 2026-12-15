@@ -201,7 +201,7 @@ def _dispatch_acc(q_idx, acc_list, c0, c1, c2, fn):
 def _emit_chunk_b(
     n_dx, rn_p, in_b, elem_in_a, z_i32, acc_list, consts, mm_dx, mm_dx2, mm_dx3
 ):
-    c0, c1, c2, c3, _, _ = consts
+    c0, c1, c2, c3, _, _, _ = consts
     with if_(n_dx == c3) as is_dx3:
         for q in range_(rn_p):
             q_i32 = arith.index_cast(q, to=T.i32())
@@ -234,10 +234,42 @@ def _emit_chunk_b(
                 in_b.release(1)
 
 
-def _emit_core_layer(
-    l_idx, ltab, in_a, in_b, out_c, acc_list, consts, idx_c, kernels, row_off_c, m
+def _emit_skip_a_pass(kind_code, n_chunks, rn_p, in_b, consts):
+    c0, c1, _, _, _, _, c9 = consts
+    n_taps = arith.select(kind_code == c0, c1, c9)
+    total_b = n_taps * n_chunks * rn_p
+    for _ in range_(total_b):
+        in_b.acquire(1)
+        in_b.release(1)
+
+
+def _emit_active_a_pass(
+    kind_code, n_a_groups, n_chunks, rn_p, in_a, in_b, acc_list, consts,
+    mm_dx, mm_dx2, mm_dx3,
 ):
-    c0, c1, c2, c3, c4, c6 = consts
+    c0, c1, c2, c3, _, _, _ = consts
+    for g_idx in range_(n_a_groups):
+        g_i32 = arith.index_cast(g_idx, to=T.i32())
+        n_dx_s = arith.select((g_i32 & c1) == c0, c2, c1)
+        n_dx = arith.select(
+            kind_code == c0, c1, arith.select(kind_code == c1, c3, n_dx_s)
+        )
+        for c_idx in range_(n_chunks):
+            c_i32 = arith.index_cast(c_idx, to=T.i32())
+            z_i32 = arith.select((g_i32 == c0) & (c_i32 == c0), c1, c0)
+            elem_in_a = in_a.acquire(1)
+            _emit_chunk_b(
+                n_dx, rn_p, in_b, elem_in_a, z_i32, acc_list,
+                consts, mm_dx, mm_dx2, mm_dx3,
+            )
+            in_a.release(1)
+
+
+def _emit_core_layer(
+    l_idx, ltab, in_a, in_b, out_c, acc_list, consts, idx_c, kernels,
+    row_off, row_off_c, m,
+):
+    c0, c1, c2, c3, c4, c6, _c9 = consts
     idx_2, idx_stride, idx_k = idx_c
     mm_dx, mm_dx2, mm_dx3, epi = kernels
     base = idx_2 + l_idx * idx_stride
@@ -257,27 +289,32 @@ def _emit_core_layer(
     n_a_groups = arith.select(
         kind_code == c0, c1, arith.select(kind_code == c1, c3, c6)
     )
+    row2_delta = arith.constant(row_off - 2 * m) if row_off >= 2 * m else None
     for mb_idx in range_(my_m_blks):
+        skip_a = (
+            (r_start - row2_delta + arith.index_cast(mb_idx, to=T.i32()) * r_step)
+            >= hwp
+            if row_off >= 2 * m
+            else None
+        )
         for ap in range_(pair_passes):
             ap_i32 = arith.index_cast(ap, to=T.i32())
             rem = rn_col - ap_i32 * c4
             rem_pos = arith.select(rem > c0, rem, c0)
             rn_p = arith.select(rem_pos < c4, rem_pos, c4)
-            for g_idx in range_(n_a_groups):
-                g_i32 = arith.index_cast(g_idx, to=T.i32())
-                n_dx_s = arith.select((g_i32 & c1) == c0, c2, c1)
-                n_dx = arith.select(
-                    kind_code == c0, c1, arith.select(kind_code == c1, c3, n_dx_s)
-                )
-                for c_idx in range_(n_chunks):
-                    c_i32 = arith.index_cast(c_idx, to=T.i32())
-                    z_i32 = arith.select((g_i32 == c0) & (c_i32 == c0), c1, c0)
-                    elem_in_a = in_a.acquire(1)
-                    _emit_chunk_b(
-                        n_dx, rn_p, in_b, elem_in_a, z_i32, acc_list,
-                        consts, mm_dx, mm_dx2, mm_dx3,
+            if skip_a is not None:
+                with if_(skip_a) as sk_b:
+                    _emit_skip_a_pass(kind_code, n_chunks, rn_p, in_b, consts)
+                with else_(sk_b):
+                    _emit_active_a_pass(
+                        kind_code, n_a_groups, n_chunks, rn_p, in_a, in_b,
+                        acc_list, consts, mm_dx, mm_dx2, mm_dx3,
                     )
-                    in_a.release(1)
+            else:
+                _emit_active_a_pass(
+                    kind_code, n_a_groups, n_chunks, rn_p, in_a, in_b,
+                    acc_list, consts, mm_dx, mm_dx2, mm_dx3,
+                )
             for q in range_(rn_p):
                 q_i32 = arith.index_cast(q, to=T.i32())
                 bias_tile = in_b.acquire(1)
@@ -303,7 +340,7 @@ def _make_core_fn(row_off: int, m: int):
         hdr = in_b.acquire(1)
         copy_hdr(hdr, ltab)
         in_b.release(1)
-        consts = tuple(arith.constant(i) for i in (0, 1, 2, 3, 4, 6))
+        consts = tuple(arith.constant(i) for i in (0, 1, 2, 3, 4, 6, 9))
         row_off_c = arith.constant(row_off)
         idx_c = (
             arith.constant(2, index=True),
@@ -316,7 +353,7 @@ def _make_core_fn(row_off: int, m: int):
         for l_idx in range_(n_layers):
             _emit_core_layer(
                 l_idx, ltab, in_a, in_b, out_c, acc_list,
-                consts, idx_c, kernels, row_off_c, m,
+                consts, idx_c, kernels, row_off, row_off_c, m,
             )
 
     return core_fn
@@ -462,8 +499,10 @@ def _unit_a_fills(
                 sp, m, n_groups, p_gr, p_mbs, use_batch, step0, cur_bs
             )
             if pair_w is not None:
-                a_fills.append((2 * p, pair_w[0]))
-                a_fills.append((2 * p + 1, pair_w[1]))
+                if pair_w[0]:
+                    a_fills.append((2 * p, pair_w[0]))
+                if pair_w[1]:
+                    a_fills.append((2 * p + 1, pair_w[1]))
         return a_fills
     for col in range(n_aie_cols):
         gr, _, _rn_col, my_m_blks = sched[col]
