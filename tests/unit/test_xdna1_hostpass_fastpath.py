@@ -106,6 +106,7 @@ def _load(so):
     lib.hp_copy.restype = None
     lib.hp_maxpool.restype = ctypes.c_int
     lib.hp_avgpool.restype = ctypes.c_int
+    lib.hp_planes.restype = None
     return lib
 
 
@@ -200,6 +201,37 @@ def _ref_avgpool(a0, s, d, cmap):
                 for i in range(d.w):
                     ch = cmap[i]
                     a[_pix_ch(d, i, y, x)] = vals[ch] if 0 <= ch < len(vals) else 0
+    return a
+
+
+def _ref_planes_avg(a0, s, e_off, o_off, plane_pix, wpin):
+    H_even = wpin - 2
+    H = s.lvl
+    nc = (s.w + 31) // 32
+    a = a0.copy()
+    with np.errstate(invalid="ignore", over="ignore"):
+        for cb in range(nc):
+            cw = min(32, s.w - cb * 32)
+            for part in (0, 1):
+                base_p = e_off if part == 0 else o_off
+                p_cb = base_p + cb * plane_pix * 32
+                for k in range(part, H_even // 2 + part):
+                    y = 2 * k if part == 0 else 2 * k - 1
+                    dst = p_cb + k * wpin * 32
+                    for x in range(H_even):
+                        d = dst + (x + 1) * 32
+                        if y >= H - 1 or x >= H - 1:
+                            a[d : d + cw] = 0
+                        else:
+                            for c in range(cw):
+                                ch = cb * 32 + c
+                                p00 = _f32(a[_pix_ch(s, ch, y, x)])
+                                p10 = _f32(a[_pix_ch(s, ch, y + 1, x)])
+                                p01 = _f32(a[_pix_ch(s, ch, y, x + 1)])
+                                p11 = _f32(a[_pix_ch(s, ch, y + 1, x + 1)])
+                                total = ((p00 + p10) + p01) + p11
+                                val = np.float32(total * np.float32(0.25))
+                                a[d + c] = _bits_f32(val)
     return a
 
 
@@ -486,6 +518,62 @@ class TestHostPassFastPath(unittest.TestCase):
         )
         self.assertTrue(ok, why)
 
+    def test_resize_shifted_and_padded_sweep(self):
+        for scale in (1, 2, 4):
+            for slvl in (2, 4):
+                dlvl = slvl * scale
+                spix = _pix_sz(slvl, slvl + 2, 5)
+                dpix = _pix_sz(dlvl, dlvl + 2, 7)
+                s = _mk(1000, spix, 0, 5, slvl, slvl + 2, 96)
+                d = _mk(200000, dpix, 32, 7, dlvl, dlvl + 2, 64)
+                cases = ((0, 48), (0, 30), (16, 48), (24, 40), (31, 64), (32, 32))
+                for shift, valid in cases:
+                    cmap = np.full(64, -1, dtype=np.int32)
+                    cmap[:valid] = np.arange(shift, shift + valid, dtype=np.int32)
+                    ok, why = _check(
+                        self.lib, "resize", s, d, cmap, {"scale": scale},
+                        seed=scale * 1000 + slvl * 100 + shift + valid,
+                    )
+                    self.assertTrue(ok, f"shift={shift} valid={valid}: {why}")
+
+    def test_resize_shifted_overlap_falls_back(self):
+        pix = _pix_sz(8, 10, 4)
+        s = _mk(4096, pix, 0, 4, 4, 10, 96)
+        d = _mk(4096, pix, 32, 4, 8, 10, 64)
+        cmap = np.full(64, -1, dtype=np.int32)
+        cmap[:48] = np.arange(16, 64, dtype=np.int32)
+        ok, why = _check(self.lib, "resize", s, d, cmap, {"scale": 2}, seed=303)
+        self.assertTrue(ok, why)
+
+    def test_planes_avg_bit_exact_sweep(self):
+        for slvl in (4, 5, 8):
+            h_even = slvl + 1 if slvl % 2 else slvl
+            wpin = h_even + 2
+            spix = _pix_sz(slvl, slvl + 1, 5)
+            plane_pix = (h_even // 2 + 2) * wpin + 8
+            for w in (32, 64):
+                nc = (w + 31) // 32
+                s = _mk(1000, spix, 0, 5, slvl, slvl + 1, w)
+                e_off = _hi(s) + 64
+                o_off = e_off + nc * plane_pix * 32
+                n_arena = o_off + nc * plane_pix * 32 + 64
+                for pi, pat in enumerate(_patterns(n_arena, slvl * 100 + w)):
+                    a_got = pat.copy()
+                    self.lib.hp_planes(
+                        a_got.ctypes.data_as(ctypes.c_void_p),
+                        s,
+                        ctypes.c_long(e_off),
+                        ctypes.c_long(o_off),
+                        ctypes.c_long(plane_pix),
+                        wpin,
+                        1,
+                    )
+                    a_want = _ref_planes_avg(pat, s, e_off, o_off, plane_pix, wpin)
+                    self.assertTrue(
+                        np.array_equal(a_got, a_want),
+                        f"slvl={slvl} w={w} pat={pi}: {(a_got != a_want).sum()} differ",
+                    )
+
 
 @unittest.skipUnless(HAVE_GCC, "needs gcc")
 class TestPlantedBugsAreCaught(unittest.TestCase):
@@ -533,6 +621,32 @@ class TestPlantedBugsAreCaught(unittest.TestCase):
         cmap[0] = 1
         ok, _ = _check(lib, "resize", s, d, cmap, {"scale": 1}, seed=13)
         self.assertFalse(ok, "non-identity cmap treated as identity went undetected")
+
+    def test_shifted_overlap_guard_removal_is_caught(self):
+        lib = self._mutate("return dhi <= slo || shi <= dlo;", "return 1;")
+        pix = _pix_sz(8, 10, 4)
+        s = _mk(4096, pix, 0, 4, 4, 10, 96)
+        d = _mk(4096, pix, 32, 4, 8, 10, 64)
+        cmap = np.full(64, -1, dtype=np.int32)
+        cmap[:48] = np.arange(16, 64, dtype=np.int32)
+        ok, _ = _check(lib, "resize", s, d, cmap, {"scale": 2}, seed=303)
+        self.assertFalse(ok, "overlapping shifted resize went undetected")
+
+    def test_shifted_tail_zero_skip_is_caught(self):
+        old = (
+            "if (cw < 32) {\n"
+            "        memset(dst + cw, 0, (size_t)(32 - cw) * 2);\n"
+            "    }"
+        )
+        lib = self._mutate(old, "if (cw < 0) { memset(dst, 0, 2); }")
+        spix = _pix_sz(4, 6, 5)
+        dpix = _pix_sz(8, 10, 7)
+        s = _mk(1000, spix, 0, 5, 4, 6, 64)
+        d = _mk(200000, dpix, 0, 7, 8, 10, 64)
+        cmap = np.full(64, -1, dtype=np.int32)
+        cmap[:48] = np.arange(16, 64, dtype=np.int32)
+        ok, _ = _check(lib, "resize", s, d, cmap, {"scale": 2}, seed=304)
+        self.assertFalse(ok, "unzeroed padding tail went undetected")
 
 
 if __name__ == "__main__":

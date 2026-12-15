@@ -102,14 +102,73 @@ static void planes_avg_row_32(
 ) {
     const u16 *src_r0 = a + PIX32(s, cb, y, 0);
     const u16 *src_r1 = a + PIX32(s, cb, y + 1, 0);
-    int x_lim = s.lvl - 1;
+    int x_lim = s.lvl > 1 ? s.lvl - 1 : 0;
+#if defined(__AVX2__)
+    if (x_lim > 0) {
+        const __m256 q = _mm256_set1_ps(0.25f);
+        __m256 f00_0 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r0 + 0)));
+        __m256 f00_1 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r0 + 8)));
+        __m256 f00_2 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r0 + 16)));
+        __m256 f00_3 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r0 + 24)));
+        __m256 f10_0 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r1 + 0)));
+        __m256 f10_1 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r1 + 8)));
+        __m256 f10_2 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r1 + 16)));
+        __m256 f10_3 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(src_r1 + 24)));
+        for (int x = 0; x < x_lim; x++) {
+            const u16 *p01 = src_r0 + (long)(x + 1) * 32;
+            const u16 *p11 = src_r1 + (long)(x + 1) * 32;
+            u16 *d = dst_r + (long)x * 32;
+            __m256 f01_0 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + 0)));
+            __m256 f01_1 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + 8)));
+            __m256 f01_2 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + 16)));
+            __m256 f01_3 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p01 + 24)));
+            __m256 f11_0 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + 0)));
+            __m256 f11_1 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + 8)));
+            __m256 f11_2 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + 16)));
+            __m256 f11_3 = bf16x8_to_f32x8(_mm_loadu_si128((const __m128i *)(p11 + 24)));
+            __m256 s0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00_0, f10_0), f01_0), f11_0);
+            __m256 s1 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00_1, f10_1), f01_1), f11_1);
+            __m256 s2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00_2, f10_2), f01_2), f11_2);
+            __m256 s3 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(f00_3, f10_3), f01_3), f11_3);
+            _mm_storeu_si128((__m128i *)(d + 0), f32x8_to_bf16x8(_mm256_mul_ps(s0, q)));
+            _mm_storeu_si128((__m128i *)(d + 8), f32x8_to_bf16x8(_mm256_mul_ps(s1, q)));
+            _mm_storeu_si128((__m128i *)(d + 16), f32x8_to_bf16x8(_mm256_mul_ps(s2, q)));
+            _mm_storeu_si128((__m128i *)(d + 24), f32x8_to_bf16x8(_mm256_mul_ps(s3, q)));
+            f00_0 = f01_0;
+            f00_1 = f01_1;
+            f00_2 = f01_2;
+            f00_3 = f01_3;
+            f10_0 = f11_0;
+            f10_1 = f11_1;
+            f10_2 = f11_2;
+            f10_3 = f11_3;
+        }
+    }
+#else
     for (int x = 0; x < x_lim; x++) {
         const u16 *p00 = src_r0 + (long)x * 32;
         const u16 *p10 = src_r1 + (long)x * 32;
         avg2x2_32(p00, p10, p00 + 32, p10 + 32, dst_r + (long)x * 32);
     }
+#endif
     if (H_even > x_lim) {
         memset(dst_r + (long)x_lim * 32, 0, (size_t)(H_even - x_lim) * 64);
+    }
+}
+
+static void planes_avg_cb_32(
+    u16 *a, Map s, int cb, long e_cb, long o_cb, int H_even, int wpin
+) {
+    int H = s.lvl;
+    for (int y = 0; y < H_even; y++) {
+        long base_p = (y & 1) == 0 ? e_cb : o_cb;
+        int k = (y + 1) >> 1;
+        u16 *dst_r = a + base_p + (long)k * wpin * 32 + 32;
+        if (y >= H - 1) {
+            memset(dst_r, 0, (size_t)H_even * 64);
+        } else {
+            planes_avg_row_32(a, s, cb, y, dst_r, H_even);
+        }
     }
 }
 
@@ -188,8 +247,12 @@ void hp_planes(u16 *a, Map s, long E, long O, long plane_pix, int wpin, int avg)
         pr.cw = rem < 32 ? rem : 32;
         long e_cb = E + (long)cb * plane_pix * 32;
         long o_cb = O + (long)cb * plane_pix * 32;
-        planes_part(a, pr, e_cb, 0, wpin);
-        planes_part(a, pr, o_cb, 1, wpin);
+        if (avg && pr.cw == 32) {
+            planes_avg_cb_32(a, s, cb, e_cb, o_cb, H_even, wpin);
+        } else {
+            planes_part(a, pr, e_cb, 0, wpin);
+            planes_part(a, pr, o_cb, 1, wpin);
+        }
     }
 }
 
@@ -807,10 +870,147 @@ static void resize_generic_px(
     }
 }
 
+typedef struct {
+    int shift;
+    int valid_w;
+    int off;
+    int lo_n;
+    int base_cb_s;
+    int scale;
+} ShiftSpec;
+
+static int shifted_cmap(
+    const int *cmap, int d_w, int s_w, int *shift_out, int *valid_out
+) {
+    if (d_w <= 0 || cmap[0] < 0) {
+        return 0;
+    }
+    int shift = cmap[0];
+    int valid = 0;
+    while (valid < d_w && cmap[valid] >= 0) {
+        if (cmap[valid] != shift + valid) {
+            return 0;
+        }
+        valid++;
+    }
+    for (int j = valid; j < d_w; j++) {
+        if (cmap[j] != -1) {
+            return 0;
+        }
+    }
+    if (shift + valid > s_w) {
+        return 0;
+    }
+    *shift_out = shift;
+    *valid_out = valid;
+    return 1;
+}
+
+static inline int ranges_disjoint_shifted(Map s, Map d, int shift, int valid_w) {
+    long slo = s.base + ((s.c0 + shift) / 32) * s.pix * 32;
+    long shi = s.base + ((s.c0 + shift + valid_w + 31) / 32) * s.pix * 32;
+    long dlo = d.base + (d.c0 / 32) * d.pix * 32;
+    long dhi = dlo + ((long)(d.w + 31) / 32) * d.pix * 32;
+    return dhi <= slo || shi <= dlo;
+}
+
+static inline void copy_shifted_px(
+    const u16 *src0, const u16 *src1, u16 *dst, int off, int n0, int n1, int cw
+) {
+    if (n0 > 0) {
+        memcpy(dst, src0 + off, (size_t)n0 * 2);
+    }
+    if (n1 > 0) {
+        memcpy(dst + n0, src1, (size_t)n1 * 2);
+    }
+    if (cw < 32) {
+        memset(dst + cw, 0, (size_t)(32 - cw) * 2);
+    }
+}
+
+static void resize_shifted_row(
+    u16 *dst, const u16 *src0, const u16 *src1, int s_lvl, ShiftSpec ss, int cw
+) {
+    int n0 = cw < ss.lo_n ? cw : ss.lo_n;
+    int n1 = cw > ss.lo_n ? cw - ss.lo_n : 0;
+    if (ss.scale == 1) {
+        for (int sx = 0; sx < s_lvl; sx++) {
+            const u16 *p1 = src1 ? src1 + (long)sx * 32 : NULL;
+            copy_shifted_px(
+                src0 + (long)sx * 32, p1, dst + (long)sx * 32, ss.off, n0, n1, cw
+            );
+        }
+        return;
+    }
+    u16 px[32];
+    for (int sx = 0; sx < s_lvl; sx++) {
+        const u16 *p1 = src1 ? src1 + (long)sx * 32 : NULL;
+        copy_shifted_px(src0 + (long)sx * 32, p1, px, ss.off, n0, n1, cw);
+        u16 *out = dst + (long)sx * ss.scale * 32;
+        for (int rx = 0; rx < ss.scale; rx++) {
+            memcpy(out + (long)rx * 32, px, 64);
+        }
+    }
+}
+
+static void resize_shifted_chunk(u16 *a, Map s, Map d, int cb_d, ShiftSpec ss) {
+    int rem = ss.valid_w - cb_d * 32;
+    int cw = rem <= 0 ? 0 : (rem < 32 ? rem : 32);
+    if (cw == 0) {
+        for (int dy = 0; dy < d.lvl; dy++) {
+            memset(a + PIX32(d, cb_d, dy, 0), 0, (size_t)d.lvl * 64);
+        }
+        return;
+    }
+    int cb_s = ss.base_cb_s + cb_d;
+    if (ss.off == 0 && cw == 32 && ss.scale == 1) {
+        for (int sy = 0; sy < s.lvl; sy++) {
+            memcpy(a + PIX32(d, cb_d, sy, 0), a + PIX32(s, cb_s, sy, 0), (size_t)d.lvl * 64);
+        }
+        return;
+    }
+    int has_hi = cw > ss.lo_n;
+    for (int sy = 0; sy < s.lvl; sy++) {
+        u16 *dst0 = a + PIX32(d, cb_d, sy * ss.scale, 0);
+        const u16 *src0 = a + PIX32(s, cb_s, sy, 0);
+        const u16 *src1 = has_hi ? a + PIX32(s, cb_s + 1, sy, 0) : NULL;
+        resize_shifted_row(dst0, src0, src1, s.lvl, ss, cw);
+        for (int ry = 1; ry < ss.scale; ry++) {
+            memcpy(a + PIX32(d, cb_d, sy * ss.scale + ry, 0), dst0, (size_t)d.lvl * 64);
+        }
+    }
+}
+
+static int resize_shifted_fast(u16 *a, Map s, Map d, const int *cmap, int scale) {
+    if (d.w <= 0 || (d.w & 31) != 0 || (s.c0 & 31) != 0 || (d.c0 & 31) != 0) {
+        return 0;
+    }
+    if (scale < 1 || d.lvl != s.lvl * scale) {
+        return 0;
+    }
+    int shift = 0;
+    int valid_w = 0;
+    if (!shifted_cmap(cmap, d.w, s.w, &shift, &valid_w)) {
+        return 0;
+    }
+    if (!ranges_disjoint_shifted(s, d, shift, valid_w)) {
+        return 0;
+    }
+    ShiftSpec ss = {shift, valid_w, shift & 31, 32 - (shift & 31), shift >> 5, scale};
+    int nc = d.w / 32;
+    for (int cb_d = 0; cb_d < nc; cb_d++) {
+        resize_shifted_chunk(a, s, d, cb_d, ss);
+    }
+    return 1;
+}
+
 /* nearest integer-factor resize */
 int hp_resize(u16 *a, Map s, Map d, const int *cmap, int scale) {
     if (copy_fast(s, d, cmap)) {
         resize_fast(a, s, d, scale);
+        return 0;
+    }
+    if (resize_shifted_fast(a, s, d, cmap, scale)) {
         return 0;
     }
     u16 stack_res[2048];
